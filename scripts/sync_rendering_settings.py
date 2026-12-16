@@ -32,8 +32,9 @@ def main():
     qual_tt["m_CurrentQuality"] = apk_qual.get("m_CurrentQuality", 0)
     win_qual_obj.save_typetree(qual_tt)
 
+    out_bytes = env_win.file.save()
     with open(args.win_ggm, "wb") as f:
-        f.write(env_win.file.save())
+        f.write(out_bytes)
     print(f"Synced Linear ColorSpace + GraphicsSettings + QualitySettings -> {args.win_ggm}")
 
 
