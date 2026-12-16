@@ -1,6 +1,9 @@
+import argparse
 import os
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ap = argparse.ArgumentParser()
+ap.add_argument("--root", default=os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+ROOT = os.path.abspath(ap.parse_args().root)
 
 FORBIDDEN_EXTS = {".ab", ".apk", ".acb", ".awb", ".acf", ".usm", ".mp4", ".log"}
 FORBIDDEN_FILES = {

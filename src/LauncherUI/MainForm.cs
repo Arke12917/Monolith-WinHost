@@ -19,6 +19,8 @@ public sealed class MainForm : Form
     private readonly Button _installBtn = new();
     private readonly Button _launchBtn = new();
     private readonly Button _launchDebugBtn = new();
+    private readonly Button _depsBtn = new();
+    private readonly Button _exportLogBtn = new();
     private readonly ProgressBar _progress = new();
     private readonly TextBox _logBox = new();
     private readonly Button[] _browseBtns = new Button[4];
@@ -61,6 +63,7 @@ public sealed class MainForm : Form
         UpdateCriwareStatus();
         UpdateLaunchButtons();
 
+        Shown += (_, _) => CheckDependencies(showPopupAlways: false);
         FormClosing += (_, _) => SaveConfig();
     }
 
@@ -114,18 +117,26 @@ public sealed class MainForm : Form
         _criBox.TextChanged += (_, _) => UpdateCriwareStatus();
 
         y += 64;
-        ConfigureButton(_installBtn, "Install / Update", AccentBlue, new Point(24, y), 165);
+        ConfigureButton(_installBtn, "Install / Update", AccentBlue, new Point(24, y), 145);
         _installBtn.Click += async (_, _) => await RunInstallAsync();
 
-        ConfigureButton(_launchBtn, "Launch Game", Color.FromArgb(46, 160, 95), new Point(200, y), 150);
+        ConfigureButton(_launchBtn, "Launch Game", Color.FromArgb(46, 160, 95), new Point(179, y), 130);
         _launchBtn.Click += (_, _) => LaunchGame(debug: false);
 
-        ConfigureButton(_launchDebugBtn, "Launch Debug (FPS)", Color.FromArgb(58, 66, 86), new Point(360, y), 170);
+        ConfigureButton(_launchDebugBtn, "Launch Debug (FPS)", Color.FromArgb(58, 66, 86), new Point(319, y), 150);
         _launchDebugBtn.Click += (_, _) => LaunchGame(debug: true);
+
+        ConfigureButton(_depsBtn, "Check Deps", Color.FromArgb(58, 66, 86), new Point(479, y), 115);
+        _depsBtn.Click += (_, _) => CheckDependencies(showPopupAlways: true);
+
+        ConfigureButton(_exportLogBtn, "Export Log", Color.FromArgb(58, 66, 86), new Point(604, y), 115);
+        _exportLogBtn.Click += (_, _) => ExportLog();
 
         Controls.Add(_installBtn);
         Controls.Add(_launchBtn);
         Controls.Add(_launchDebugBtn);
+        Controls.Add(_depsBtn);
+        Controls.Add(_exportLogBtn);
 
         y += 46;
         _progress.Location = new Point(24, y);
@@ -259,6 +270,7 @@ public sealed class MainForm : Form
         _outBox.Enabled = !running;
         foreach (var b in _browseBtns) b.Enabled = !running;
         _installBtn.Enabled = !running;
+        _depsBtn.Enabled = !running;
         UpdateLaunchButtons();
     }
 
@@ -282,8 +294,114 @@ public sealed class MainForm : Form
         else if (line.Contains("Installation complete!")) _progress.Value = 100;
     }
 
-    private static (string exe, string prefixArgs) ResolvePython()
+    private static (int exitCode, string output) RunQuickCommand(string exe, string args)
     {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo(exe, args)
+            {
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            });
+            if (p == null) return (-1, "");
+            string stdout = p.StandardOutput.ReadToEnd();
+            string stderr = p.StandardError.ReadToEnd();
+            p.WaitForExit(4000);
+            return (p.ExitCode, (stdout + "\n" + stderr).Trim());
+        }
+        catch
+        {
+            return (-1, "");
+        }
+    }
+
+    private void CheckDependencies(bool showPopupAlways)
+    {
+        var lines = new System.Text.StringBuilder();
+        bool missingRequired = false;
+
+        // 1. Python 3.10+
+        var (pyExe, pyPrefix) = ResolvePython();
+        if (!string.IsNullOrEmpty(pyExe))
+        {
+            var (_, pyVer) = RunQuickCommand(pyExe, $"{pyPrefix}--version");
+            lines.AppendLine($"[OK]   Python: {pyVer}");
+
+            // 2. Python packages
+            var (pkgRc, _) = RunQuickCommand(pyExe, $"{pyPrefix}-c \"import UnityPy, lz4, Crypto\"");
+            lines.AppendLine(pkgRc == 0
+                ? "[OK]   Python packages: UnityPy, lz4, pycryptodome"
+                : "[INFO] Python packages: UnityPy / lz4 / pycryptodome will auto-install via pip during Install");
+        }
+        else
+        {
+            missingRequired = true;
+            lines.AppendLine("[MISS] Python 3.10+ not found (install from https://www.python.org/downloads/)");
+        }
+
+        // 3. .NET 9 Runtime (skip requirement if self-contained)
+        string winPatcherExe = Path.Combine(_rootDir, "tools", "WinPatcher", "WinPatcher.exe");
+        bool isSelfContained = File.Exists(winPatcherExe) && new FileInfo(winPatcherExe).Length > 10 * 1024 * 1024;
+        if (isSelfContained)
+        {
+            lines.AppendLine("[OK]   .NET 9 Runtime: Self-contained (bundled)");
+        }
+        else
+        {
+            var (dnRc, dnOut) = RunQuickCommand("dotnet", "--list-runtimes");
+            if (dnRc == 0 && dnOut.Contains("Microsoft.NETCore.App 9."))
+            {
+                lines.AppendLine("[OK]   .NET 9 Runtime: Installed");
+            }
+            else
+            {
+                missingRequired = true;
+                lines.AppendLine("[MISS] .NET 9 Runtime not found (install .NET 9 Desktop Runtime from https://dotnet.microsoft.com/download/dotnet/9.0)");
+            }
+        }
+
+        // 4. Patcher tools
+        bool hasWinPatcher = File.Exists(Path.Combine(_rootDir, "tools", "WinPatcher", "WinPatcher.exe"));
+        bool hasCriPatcher = File.Exists(Path.Combine(_rootDir, "tools", "CriWarePatcher", "CriWarePatcher.exe"));
+        if (hasWinPatcher && hasCriPatcher)
+            lines.AppendLine("[OK]   Patchers: WinPatcher.exe & CriWarePatcher.exe");
+        else
+        {
+            missingRequired = true;
+            lines.AppendLine("[MISS] Patchers missing in tools\\ (WinPatcher.exe / CriWarePatcher.exe)");
+        }
+
+        // 5. Il2CppDumper
+        bool hasDumper = File.Exists(Path.Combine(_rootDir, "tools", "Il2CppDumper", "Il2CppDumper.exe"));
+        lines.AppendLine(hasDumper
+            ? "[OK]   Il2CppDumper: Present in tools\\Il2CppDumper\\"
+            : "[INFO] Il2CppDumper: Will auto-download from GitHub during Install");
+
+        string report = lines.ToString().TrimEnd();
+        _logBox.AppendText("=== Dependency Check ===" + Environment.NewLine + report + Environment.NewLine + Environment.NewLine);
+
+        if (missingRequired || showPopupAlways)
+        {
+            string header = missingRequired
+                ? "Some required dependencies are missing:\n\n"
+                : "All required dependencies are installed!\n\n";
+            MessageBox.Show(
+                this,
+                header + report,
+                missingRequired ? "Missing Dependencies" : "Dependency Check",
+                MessageBoxButtons.OK,
+                missingRequired ? MessageBoxIcon.Warning : MessageBoxIcon.Information);
+        }
+    }
+
+    private (string exe, string prefixArgs) ResolvePython()
+    {
+        string embedPy = Path.Combine(_rootDir, "python_embed", "python.exe");
+        if (File.Exists(embedPy))
+            return (embedPy, "");
+
         foreach (var cand in new[] { ("py", "-3 "), ("python", "") })
         {
             try
@@ -377,8 +495,87 @@ public sealed class MainForm : Form
         }
         else
         {
-            AppendLog($"[Launcher] Install failed with exit code {exitCode}.");
-            MessageBox.Show(this, $"Install failed (exit code {exitCode}). Check the log output.", "Install Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            var (errCode, errTitle, errExplain) = DiagnoseInstallError(_logBox.Text, exitCode);
+            AppendLog("");
+            AppendLog($"[Launcher] Install FAILED ({errCode}: {errTitle})");
+            AppendLog($"[Launcher] {errExplain}");
+            MessageBox.Show(
+                this,
+                $"Install failed ({errCode}: {errTitle})\n\n{errExplain}\n\nTip: Click 'Export Log' to save the full log.",
+                $"Install Failed - {errCode}",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
+    }
+
+    private static (string code, string title, string explanation) DiagnoseInstallError(string log, int exitCode)
+    {
+        string low = (log ?? "").ToLowerInvariant();
+        if (low.Contains("not found") && low.Contains("apk"))
+            return ("ERR_NO_APK", "APK File Not Found", "The selected .apk file could not be opened. Verify the path exists and is readable.");
+        if (low.Contains("2147516566") || (low.Contains("il2cppdumper") && low.Contains("dotnet")))
+            return ("ERR_IL2CPP_DOTNET", "Il2CppDumper Runtime Error", "Il2CppDumper could not start due to a missing runtime. Delete tools\\Il2CppDumper\\ and re-run Install so the Windows .NET Framework release is downloaded.");
+        if (low.Contains("il2cppdumper") && (low.Contains("timed out") || low.Contains("urlopen") || low.Contains("github")))
+            return ("ERR_IL2CPP_DOWNLOAD", "Il2CppDumper Download Failed", "Could not download Il2CppDumper from GitHub. Check your internet connection or manually extract Il2CppDumper.exe into tools\\Il2CppDumper\\.");
+        if (low.Contains("did not produce dummydll") || (low.Contains("il2cppdumper") && low.Contains("error")))
+            return ("ERR_IL2CPP_FAILED", "Il2CppDumper Failed", "Il2CppDumper failed to extract DummyDll from libil2cpp.so + global-metadata.dat. Confirm you selected the valid Black Beacon Global APK.");
+        if (low.Contains("modulenotfounderror") || low.Contains("pip"))
+            return ("ERR_PIP_FAILED", "Python Dependency Install Failed", "A required Python package (UnityPy, lz4, or pycryptodome) failed to import or install. Run: py -3 -m pip install UnityPy lz4 pycryptodome");
+        if (low.Contains("microsoft.netcore.app") || low.Contains("you must install .net") || low.Contains("-2147450730"))
+            return ("ERR_DOTNET9_MISSING", ".NET 9 Runtime Missing", "WinPatcher / CriWarePatcher require .NET 9 Desktop Runtime (x64). Install it from https://dotnet.microsoft.com/download/dotnet/9.0 and retry.");
+        if (low.Contains("winpatcher stderr") || low.Contains("criwarepatcher stderr"))
+            return ("ERR_PATCHER_FAILED", "Managed Assembly Patcher Failed", "WinPatcher or CriWarePatcher failed while patching extracted DLLs. Check the log above for the exact assembly error.");
+        if (low.Contains("failed to extract any hot-update dlls"))
+            return ("ERR_HOTUPDATE_EXTRACT", "Hot-Update DLL Extraction Failed", "Could not find hot-update DLLs in the APK/CDN bundles. Ensure the APK is the patched Cerulean Eternity APK.");
+        if (low.Contains("permissionerror") || low.Contains("access is denied") || low.Contains("being used by another process"))
+            return ("ERR_ACCESS_DENIED", "File Locked / Permission Denied", "A target file is locked (is BBWinHost.exe still running?) or folder permissions are restricted. Close the game and retry.");
+        if (low.Contains("no space left") || low.Contains("there is not enough space"))
+            return ("ERR_DISK_FULL", "Insufficient Disk Space", "Repacking AssetBundles requires ~10 GB of free space on the target drive. Free up space or choose another Target Install Directory.");
+        if (low.Contains("bulk_repack_win64") || low.Contains("failed="))
+            return ("ERR_BUNDLE_REPACK", "AssetBundle Repack Failed", "One or more AssetBundles failed to decrypt/repack. Verify the APK and CDN folder are complete and not corrupted.");
+        return ("ERR_UNKNOWN", $"Installer Exited With Code {exitCode}", "An unexpected error occurred during installation. Inspect the log box or click 'Export Log' for details.");
+    }
+
+    private void ExportLog()
+    {
+        try
+        {
+            using var dlg = new SaveFileDialog
+            {
+                Title = "Export Installer & Game Log",
+                Filter = "Text Files (*.txt)|*.txt|Log Files (*.log)|*.log|All Files (*.*)|*.*",
+                FileName = $"BlackBeacon_Log_{DateTime.Now:yyyyMMdd_HHmmss}.txt",
+                InitialDirectory = Directory.Exists(_outBox.Text.Trim()) ? _outBox.Text.Trim() : _rootDir
+            };
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("=== BlackBeaconLauncher Log ===");
+            sb.AppendLine($"Exported: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            sb.AppendLine($"APK: {_apkBox.Text.Trim()}");
+            sb.AppendLine($"CDN: {_cdnBox.Text.Trim()}");
+            sb.AppendLine($"CRIWARE: {_criBox.Text.Trim()}");
+            sb.AppendLine($"Target: {_outBox.Text.Trim()}");
+            sb.AppendLine();
+            sb.AppendLine(_logBox.Text);
+
+            string playerLog = Path.Combine(_outBox.Text.Trim(), "player.log");
+            if (File.Exists(playerLog))
+            {
+                var allLines = File.ReadAllLines(playerLog);
+                int skip = Math.Max(0, allLines.Length - 200);
+                sb.AppendLine();
+                sb.AppendLine($"=== Game player.log (last {allLines.Length - skip} of {allLines.Length} lines) ===");
+                for (int i = skip; i < allLines.Length; i++)
+                    sb.AppendLine(allLines[i]);
+            }
+
+            File.WriteAllText(dlg.FileName, sb.ToString());
+            MessageBox.Show(this, $"Log exported to:\n{dlg.FileName}", "Export Log", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"Failed to export log:\n{ex.Message}", "Export Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
     }
 

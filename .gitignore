@@ -36,6 +36,9 @@ src/BBWinHost/UserSettings/
 # .NET / C++ / CMake Build Artifacts
 **/bin/
 **/obj/
+**/publish/
+staging/
+dist/
 .vs/
 *.user
 *.suo

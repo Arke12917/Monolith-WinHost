@@ -28,7 +28,10 @@ def ensure_python_deps():
         subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", *missing])
 
 
-def check_dotnet():
+def check_dotnet(tools_dir):
+    winpatcher = os.path.join(tools_dir, "WinPatcher", "WinPatcher.exe")
+    if os.path.exists(winpatcher) and os.path.getsize(winpatcher) > 10 * 1024 * 1024:
+        return
     try:
         res = subprocess.run(["dotnet", "--list-runtimes"], capture_output=True, text=True)
         if res.returncode == 0 and "Microsoft.NETCore.App 9." in res.stdout:
@@ -190,9 +193,8 @@ def main():
         print("[Installer] WARNING: CRIWARE DLLs not provided/skipped. In-game audio and .usm video playback will be disabled.")
 
     ensure_python_deps()
-    check_dotnet()
-
     tools_dir = os.path.join(repo_root, "tools")
+    check_dotnet(tools_dir)
     dumper_exe = ensure_il2cpp_dumper(tools_dir)
     winpatcher_exe = os.path.join(tools_dir, "WinPatcher", "WinPatcher.exe")
     cripatcher_exe = os.path.join(tools_dir, "CriWarePatcher", "CriWarePatcher.exe")
