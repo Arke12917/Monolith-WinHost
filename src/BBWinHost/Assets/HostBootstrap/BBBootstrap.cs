@@ -1,0 +1,3210 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using UnityEngine;
+using UnityEngine.EventSystems;
+
+namespace HostBootstrap
+{
+    public static class BBBootstrap
+    {
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+        private static void OnAfterSceneLoad()
+        {
+            var go = new GameObject("BBHostController");
+            UnityEngine.Object.DontDestroyOnLoad(go);
+            go.AddComponent<BBHostBehaviour>();
+        }
+    }
+
+    public class BBHostBehaviour : MonoBehaviour
+    {
+        public static BBHostBehaviour Instance { get; private set; }
+        private static Texture2D s_borderlessCursorTex = null;
+        private bool _debugEnabled = false;
+        private bool _debugOverlayVisible = false;
+        private float _fpsAccum = 0f;
+        private int _fpsFrames = 0;
+        private float _fpsValue = 0f;
+        private float _frameMsValue = 0f;
+        private Texture2D _debugBgTex = null;
+        private GUIStyle _debugBoxStyle = null;
+        private GUIStyle _debugTextStyle = null;
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetActiveWindow();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+        private static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+        private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        private const int GWL_STYLE = -16;
+        private const int GWL_EXSTYLE = -20;
+        private const long WS_POPUP = 0x80000000L;
+        private const long WS_VISIBLE = 0x10000000L;
+        private const long WS_CAPTION = 0x00C00000L;
+        private const long WS_BORDER = 0x00800000L;
+        private const long WS_DLGFRAME = 0x00400000L;
+        private const long WS_THICKFRAME = 0x00040000L;
+        private const long WS_MINIMIZEBOX = 0x00020000L;
+        private const long WS_MAXIMIZEBOX = 0x00010000L;
+        private const long WS_SYSMENU = 0x00080000L;
+        private const long WS_OVERLAPPEDWINDOW = 0x00CF0000L;
+        private const long WS_EX_DLGMODALFRAME = 0x00000001L;
+        private const long WS_EX_WINDOWEDGE = 0x00000100L;
+        private const long WS_EX_CLIENTEDGE = 0x00000200L;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_FRAMECHANGED = 0x0020;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+        private const uint SWP_NOOWNERZORDER = 0x0200;
+
+        private IntPtr _hwnd = IntPtr.Zero;
+
+        private IntPtr GetGameHwnd()
+        {
+            if (_hwnd != IntPtr.Zero) return _hwnd;
+            IntPtr h = GetActiveWindow();
+            if (h == IntPtr.Zero)
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg != IntPtr.Zero)
+                {
+                    GetWindowThreadProcessId(fg, out uint pid);
+                    if (pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id)
+                        h = fg;
+                }
+            }
+            if (h != IntPtr.Zero) _hwnd = h;
+            return _hwnd;
+        }
+
+        private static Texture2D EnsureBorderlessCursorTex()
+        {
+            if (s_borderlessCursorTex != null) return s_borderlessCursorTex;
+            var tex = new Texture2D(32, 32, TextureFormat.RGBA32, false);
+            tex.filterMode = FilterMode.Bilinear;
+            tex.wrapMode = TextureWrapMode.Clamp;
+            var pixels = new Color32[32 * 32];
+            // Draw crisp 32x32 white pointer arrow with 1px black outline, hotspot at top-left (0,0)
+            int[] widths = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 9, 6, 6, 5, 5, 4, 3, 2 };
+            int[] starts = { 0, 0, 0, 0, 0, 0, 0, 0, 0,  0,  0,  0,  0,  0, 0, 0, 6, 6, 7, 7, 8, 8 };
+            bool[,] mask = new bool[32, 32];
+            for (int r = 0; r < widths.Length; r++)
+            {
+                for (int c = starts[r]; c < starts[r] + widths[r]; c++)
+                {
+                    if (c >= 0 && c < 32) mask[r, c] = true;
+                }
+            }
+            var white = new Color32(255, 255, 255, 255);
+            var black = new Color32(0, 0, 0, 255);
+            for (int r = 0; r < 32; r++)
+            {
+                for (int c = 0; c < 32; c++)
+                {
+                    Color32 col = new Color32(0, 0, 0, 0);
+                    if (mask[r, c])
+                    {
+                        bool edge = (r == 0 || c == 0 || !mask[r - 1, c] || !mask[r + 1, c] || !mask[r, c - 1] || !mask[r, c + 1]);
+                        col = edge ? black : white;
+                    }
+                    pixels[(31 - r) * 32 + c] = col;
+                }
+            }
+            tex.SetPixels32(pixels);
+            tex.Apply(false, false);
+            s_borderlessCursorTex = tex;
+            return s_borderlessCursorTex;
+        }
+
+        public void SyncCursorModeForDisplay()
+        {
+            int mode = PlayerPrefs.GetInt("BB_DisplayMode", 0);
+            if (mode == 0)
+            {
+                Cursor.SetCursor(EnsureBorderlessCursorTex(), Vector2.zero, CursorMode.ForceSoftware);
+            }
+            else
+            {
+                Cursor.SetCursor(null, Vector2.zero, CursorMode.Auto);
+            }
+        }
+        private string GetArg(string key, string defaultVal = "")
+        {
+            string prefix = key + "=";
+            foreach (var arg in Environment.GetCommandLineArgs())
+            {
+                if (arg.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    return arg.Substring(prefix.Length).Trim('"');
+            }
+            return defaultVal;
+        }
+
+        private IEnumerator Start()
+        {
+            Instance = this;
+            string managedFallback = Path.Combine(Application.dataPath, "Managed");
+            string hotDir = GetArg("-bb-hotupdate", managedFallback);
+            string dummyDir = GetArg("-bb-dummy", managedFallback);
+            string outPng = GetArg("-bb-png", "");
+            float autoQuitSec = -1f;
+            float.TryParse(GetArg("-bb-autoquit", "-1"), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out autoQuitSec);
+            bool tapStart = Array.Exists(Environment.GetCommandLineArgs(), a => a.Equals("-bb-tapstart", StringComparison.OrdinalIgnoreCase));
+            _debugEnabled = Array.Exists(Environment.GetCommandLineArgs(), a =>
+                a.Equals("-bb-debug", StringComparison.OrdinalIgnoreCase) ||
+                a.Equals("-bb-fps", StringComparison.OrdinalIgnoreCase));
+            if (_debugEnabled)
+            {
+                _debugOverlayVisible = true;
+                Debug.Log("[BBHost-Debug] Debug overlay enabled via -bb-debug (F3 to toggle)");
+            }
+
+            // Satisfy ImportGate / GameConfigs.GetImportFolder() on Windows
+            string importDir = Path.Combine(Application.persistentDataPath, "import_folder");
+            Application.runInBackground = true;
+            Input.simulateMouseWithTouches = true;
+            Cursor.visible = true;
+            Cursor.lockState = CursorLockMode.None;
+            ApplyDisplayModeFromPrefs();
+            try
+            {
+                var criImpl = Type.GetType("CriWareRuntime.CriWareImpl, CriWareImpl");
+                criImpl?.GetMethod("ProbeAndInit", BindingFlags.Public | BindingFlags.Static)?.Invoke(null, null);
+                if (Array.Exists(Environment.GetCommandLineArgs(), a => a.Equals("-bb-test-usm", StringComparison.OrdinalIgnoreCase)))
+                {
+                    var manaImpl = Type.GetType("CriWareRuntime.CriManaImpl, CriWareImpl");
+                    var dummyPlayer = new object();
+                    bool ok = (bool)(manaImpl?.GetMethod("SetFile", BindingFlags.Public | BindingFlags.Static)?.Invoke(null, new object[] { dummyPlayer, null, "10007_guide_1.usm", 0 }) ?? false);
+                    if (ok) manaImpl?.GetMethod("Prepare", BindingFlags.Public | BindingFlags.Static)?.Invoke(null, new object[] { dummyPlayer });
+                    Debug.Log("[BBHost-CriManaTest] SetFile+Prepare 10007_guide_1.usm ok=" + ok);
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning("[BBHost-CriWare] Probe err: " + ex.Message);
+            }
+            System.Net.ServicePointManager.ServerCertificateValidationCallback = (s, c, ch, e) => true;
+            Directory.CreateDirectory(importDir);
+            File.WriteAllText(Path.Combine(Application.persistentDataPath, "BlackBeaconImport.path"), importDir);
+
+            // Stage plain-JSON update_version_md5 from Resources/bundle_version_md5 (DES-CBC)
+            // and merge all staged CDN/APK .ab files from StreamingAssets/assetbundles
+            try
+            {
+                string updDir = Path.Combine(Application.persistentDataPath, "update");
+                Directory.CreateDirectory(updDir);
+                string updMd5Path = Path.Combine(updDir, "update_version_md5");
+                var bv = Resources.Load<TextAsset>("bundle_version_md5");
+                if (bv != null)
+                {
+                    byte[] enc = Convert.FromBase64String(bv.text);
+                    string jsonStr;
+                    using (var des = new System.Security.Cryptography.DESCryptoServiceProvider
+                    {
+                        Key = System.Text.Encoding.UTF8.GetBytes("mnzoighu"),
+                        IV = System.Text.Encoding.UTF8.GetBytes("mgoizunh")
+                    })
+                    using (var ms = new MemoryStream())
+                    using (var cs = new System.Security.Cryptography.CryptoStream(ms, des.CreateDecryptor(), System.Security.Cryptography.CryptoStreamMode.Write))
+                    {
+                        cs.Write(enc, 0, enc.Length);
+                        cs.FlushFinalBlock();
+                        jsonStr = System.Text.Encoding.UTF8.GetString(ms.ToArray());
+                    }
+
+                    var root = LitJson.JsonMapper.ToObject(jsonStr);
+                    var versions = root["Versions"];
+                    string abDir = Path.Combine(Application.streamingAssetsPath, "assetbundles");
+                    int added = 0;
+                    if (versions != null && versions.IsObject && Directory.Exists(abDir))
+                    {
+                        var dict = (System.Collections.IDictionary)versions;
+                        foreach (string abFile in Directory.GetFiles(abDir))
+                        {
+                            string ext = Path.GetExtension(abFile).ToLowerInvariant();
+                            if (ext != ".ab" && ext != ".acf" && ext != ".acb" && ext != ".awb" && ext != ".usm" && ext != ".mp4") continue;
+                            string name = Path.GetFileName(abFile);
+                            if (!dict.Contains(name))
+                            {
+                                var entry = new LitJson.JsonData();
+                                entry["Md5"] = "";
+                                entry["Size"] = new FileInfo(abFile).Length;
+                                entry["ResCategory"] = 0;
+                                entry["Language"] = null;
+                                versions[name] = entry;
+                                added++;
+                            }
+                        }
+                        root["Count"] = versions.Count;
+                    }
+                    File.WriteAllText(updMd5Path, root.ToJson());
+                    Debug.Log($"[BBHost] Staged update_version_md5 (total={versions?.Count ?? 0}, added_cdn={added}) -> {updMd5Path}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[BBHost] Failed staging update_version_md5: {ex}");
+            }
+
+            Debug.Log($"[BBHost] Starting. GraphicsDevice={SystemInfo.graphicsDeviceType} ({SystemInfo.graphicsDeviceVersion})");
+
+            var bclSkip = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            {
+                "mscorlib", "System", "System.Core", "System.Xml", "System.Data",
+                "System.Drawing", "System.Numerics", "System.Runtime.Serialization",
+                "System.Configuration", "System.Net.Http", "System.Xml.Linq",
+                "System.IO.Compression", "System.IO.Compression.FileSystem",
+                "System.Transactions", "System.ComponentModel.Composition",
+                "System.EnterpriseServices", "System.ServiceModel.Internals",
+                "netstandard"
+            };
+
+            var loadedAssemblies = new Dictionary<string, Assembly>(StringComparer.OrdinalIgnoreCase);
+            foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                var n = asm.GetName().Name;
+                if (!string.IsNullOrEmpty(n)) loadedAssemblies[n] = asm;
+            }
+
+            AppDomain.CurrentDomain.AssemblyResolve += (sender, args) =>
+            {
+                var reqName = new AssemblyName(args.Name).Name;
+                if (string.IsNullOrEmpty(reqName)) return null;
+                if (loadedAssemblies.TryGetValue(reqName, out var existing)) return existing;
+
+                if (bclSkip.Contains(reqName) ||
+                    reqName.StartsWith("UnityEngine", StringComparison.OrdinalIgnoreCase) ||
+                    reqName.StartsWith("Unity.", StringComparison.OrdinalIgnoreCase) ||
+                    reqName.StartsWith("System", StringComparison.OrdinalIgnoreCase) ||
+                    reqName.StartsWith("Mono.", StringComparison.OrdinalIgnoreCase))
+                {
+                    return null;
+                }
+
+                foreach (var dir in new[] { hotDir, dummyDir })
+                {
+                    if (!Directory.Exists(dir)) continue;
+                    string candidate = Path.Combine(dir, reqName + ".dll");
+                    if (!File.Exists(candidate))
+                        candidate = Directory.GetFiles(dir, $"*_{reqName}.dll").FirstOrDefault();
+                    if (!string.IsNullOrEmpty(candidate) && File.Exists(candidate))
+                    {
+                        Debug.Log($"[BBHost] AssemblyResolve: {reqName} <- {Path.GetFileName(candidate)}");
+                        var a = Assembly.Load(File.ReadAllBytes(candidate));
+                        loadedAssemblies[reqName] = a;
+                        return a;
+                    }
+                }
+                Debug.LogWarning($"[BBHost] AssemblyResolve FAILED: {args.Name}");
+                return null;
+            };
+
+            // Hot-update and SDK DLLs are injected into Managed/ + ScriptingAssemblies.json
+            // so Unity's native MonoManager loads and registers them at startup.
+            Assembly gameUpdateAsm = AppDomain.CurrentDomain.GetAssemblies()
+                .FirstOrDefault(a => string.Equals(a.GetName().Name, "GameUpdate", StringComparison.OrdinalIgnoreCase));
+            if (gameUpdateAsm == null)
+            {
+                var t = Type.GetType("GameToLua.LoadDll, GameUpdate");
+                if (t != null) gameUpdateAsm = t.Assembly;
+            }
+            Debug.Log($"[BBHost] GameUpdate assembly from AppDomain: {(gameUpdateAsm != null ? gameUpdateAsm.FullName : "NULL")}");
+
+            if (gameUpdateAsm == null)
+            {
+                Debug.LogError("[BBHost] GameUpdate assembly not found!");
+                Application.Quit(1);
+                yield break;
+            }
+
+            // Diagnostic: verify DownloadCfgSetting deserializes from 968d4b4462c21c21efa8980ee8c7ba21.ab
+            try
+            {
+                string cfgAbPath = Path.Combine(Application.streamingAssetsPath, "assetbundles", "968d4b4462c21c21efa8980ee8c7ba21.ab");
+                var cfgAb = AssetBundle.LoadFromFile(cfgAbPath);
+                var cfgObj = cfgAb != null ? cfgAb.LoadAsset("assets/product/ui/config/downloadcfgsetting.asset") : null;
+                Debug.Log($"[BBHost-Diag] 968d4b44 ab={(cfgAb != null)}, cfgObj={(cfgObj != null ? cfgObj.GetType().FullName : "NULL")}");
+                if (cfgObj != null)
+                {
+                    var t = cfgObj.GetType();
+                    foreach (var fn in new[] { "CheckDefaultFolderInfos", "List", "DownloadAwardList", "DownloadMovieList", "SDKLanguageInfos" })
+                    {
+                        var v = t.GetField(fn)?.GetValue(cfgObj) as Array;
+                        Debug.Log($"[BBHost-Diag]   {fn}: {(v != null ? v.Length.ToString() : "NULL")}");
+                    }
+                }
+                if (cfgAb != null) cfgAb.Unload(true);
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[BBHost-Diag] cfgAb test failed: {ex}");
+            }
+
+            try
+            {
+                var loadDllType = gameUpdateAsm.GetType("GameToLua.LoadDll");
+                Debug.Log($"[BBHost] Found GameToLua.LoadDll: {loadDllType != null}");
+                if (loadDllType != null)
+                {
+                    var bootGo = new GameObject("LoadDll");
+                    bootGo.AddComponent(loadDllType);
+                    Debug.Log("[BBHost] Added GameToLua.LoadDll component to LoadDll GameObject.");
+                    StartCoroutine(GuardGuideMgrRoutine());
+                }
+            }
+            catch (Exception ex)
+            {
+                Debug.LogError($"[BBHost] Exception instantiating GameToLua.LoadDll: {ex}");
+            }
+
+            float elapsed = 0f;
+            bool forcedOfflineSkip = false;
+            bool loggedInputDiag = false;
+            bool didTapStart = false;
+            while (autoQuitSec <= 0f || elapsed < autoQuitSec)
+            {
+                elapsed += Time.unscaledDeltaTime;
+                if (!forcedOfflineSkip && elapsed >= 3.0f && gameUpdateAsm != null)
+                {
+                    forcedOfflineSkip = true;
+                    var cuType = gameUpdateAsm.GetType("GameToLua.CheckUpdate");
+                    var gcType = gameUpdateAsm.GetType("Game.GameConfigs");
+                    var idxField = cuType?.GetField("s_CurTaskIndex", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                    var finField = cuType?.GetField("s_IsFinish", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+                    var abmField = gcType?.GetField("AddressBundleMissing", BindingFlags.Static | BindingFlags.Public);
+                    Debug.Log($"[BBHost-Boot] At 3s: CheckUpdate.s_CurTaskIndex={idxField?.GetValue(null)}, s_IsFinish={finField?.GetValue(null)}, AddressBundleMissing={abmField?.GetValue(null)}");
+                    if (finField != null && !(bool)finField.GetValue(null))
+                    {
+                        Debug.Log("[BBHost-Boot] Bypassing remote CheckUpdate -> setting CheckUpdate.s_IsFinish = true to enter LoadInitDatas()");
+                        finField.SetValue(null, true);
+                    }
+                }
+                if (!loggedInputDiag && elapsed >= 6.0f)
+                {
+                    loggedInputDiag = true;
+                    var es = UnityEngine.EventSystems.EventSystem.current;
+                    Debug.Log($"[BBHost-InputDiag] EventSystem.current={(es != null ? es.name : "NULL")}, currentInputModule={(es != null && es.currentInputModule != null ? es.currentInputModule.GetType().Name : "NULL")}, simulateMouseWithTouches={Input.simulateMouseWithTouches}");
+                    Debug.Log($"[BBHost-Cursor] Cursor.visible={Cursor.visible}, Cursor.lockState={Cursor.lockState}");
+                    var uiWait = GameObject.Find("UIWaiting(Clone)");
+                    if (uiWait != null)
+                    {
+                        uiWait.SetActive(false);
+                        Debug.Log("[BBHost-InputDiag] Cleared stuck boot UIWaiting(Clone) -> SetActive(false)");
+                    }
+                    if (autoQuitSec <= 0f && !tapStart)
+                    {
+                        Debug.Log("[BBHost] Interactive mode: staying open indefinitely.");
+                        yield break;
+                    }
+                }
+                if (tapStart && !didTapStart && elapsed >= 7.0f)
+                {
+                    didTapStart = true;
+                    var es = UnityEngine.EventSystems.EventSystem.current;
+                    if (es != null)
+                    {
+                        var ped = new UnityEngine.EventSystems.PointerEventData(es);
+                        ped.position = new Vector2(Screen.width * 0.5f, Screen.height * 0.17f);
+                        var res = new System.Collections.Generic.List<UnityEngine.EventSystems.RaycastResult>();
+                        es.RaycastAll(ped, res);
+                        Debug.Log($"[BBHost-TapStart] RaycastAll at ({ped.position.x:F0},{ped.position.y:F0}) hits={res.Count}");
+                        for (int i = 0; i < Mathf.Min(res.Count, 5); i++)
+                            Debug.Log($"[BBHost-TapStart]   Hit[{i}]: {res[i].gameObject.name}");
+                        if (res.Count > 0)
+                        {
+                            var clickTarget = UnityEngine.EventSystems.ExecuteEvents.GetEventHandler<UnityEngine.EventSystems.IPointerClickHandler>(res[0].gameObject) ?? res[0].gameObject;
+                            Debug.Log($"[BBHost-TapStart] Executing pointerClick on '{clickTarget.name}'");
+                            UnityEngine.EventSystems.ExecuteEvents.Execute(clickTarget, ped, UnityEngine.EventSystems.ExecuteEvents.pointerClickHandler);
+                        }
+                    }
+                }
+                yield return null;
+            }
+
+            if (!string.IsNullOrEmpty(outPng))
+            {
+                ScreenCapture.CaptureScreenshot(outPng);
+                Debug.Log($"[BBHost] Screenshot requested: {outPng}");
+                yield return null;
+                yield return null;
+            }
+
+            Debug.Log($"[BBHost] {autoQuitSec}s boot window complete, quitting.");
+            Application.Quit(0);
+        }
+
+        private System.Collections.IEnumerator GuardGuideMgrRoutine()
+        {
+            const string luaGuard = @"
+local doneGuide = false
+if GuideMgr and GuideMgr.recove_guide then
+  if not GuideMgr._bb_recove_guarded then
+    GuideMgr._bb_recove_guarded = true
+    local orig = GuideMgr.recove_guide
+    GuideMgr.recove_guide = function(self, ui_name)
+      local ok, err = pcall(orig, self, ui_name)
+      if not ok then
+        UnityEngine.Debug.LogWarning('[BBHost] Guarded GuideMgr.recove_guide: ' .. tostring(err))
+      end
+    end
+  end
+  doneGuide = true
+end
+if Global and Global.sound_mgr then
+  local sm = Global.sound_mgr
+  if sm.check_objectsource_cuesheet and not sm._bb_cuesheet_guarded then
+    sm._bb_cuesheet_guarded = true
+    local orig_cs = sm.check_objectsource_cuesheet
+    sm.check_objectsource_cuesheet = function(self, cuesheet, add_or_remove)
+      if not cuesheet then return end
+      return orig_cs(self, cuesheet, add_or_remove)
+    end
+  end
+  if sm.change_sound_speed and not sm._bb_speed_guarded then
+    sm._bb_speed_guarded = true
+    local orig_sp = sm.change_sound_speed
+    sm.change_sound_speed = function(self, speed, impact_sound_type, impact_sound_volume)
+      if not self.v_source_effect or not self.v_source_effect.player or not self.v_source_bgm or not self.v_source_bgm.player then
+        return
+      end
+      pcall(orig_sp, self, speed, impact_sound_type, impact_sound_volume)
+    end
+  end
+  if sm.change_story_sound_speed and not sm._bb_story_speed_guarded then
+    sm._bb_story_speed_guarded = true
+    local orig_ssp = sm.change_story_sound_speed
+    sm.change_story_sound_speed = function(self, speed, target_type)
+      local src = self.get_sound_source_by_type and self:get_sound_source_by_type(target_type)
+      if not src or not src.player then return end
+      pcall(orig_ssp, self, speed, target_type)
+    end
+  end
+  if sm.reset_story_sound_speed and not sm._bb_reset_story_speed_guarded then
+    sm._bb_reset_story_speed_guarded = true
+    local orig_rssp = sm.reset_story_sound_speed
+    sm.reset_story_sound_speed = function(self, target_type)
+      local src = self.get_sound_source_by_type and self:get_sound_source_by_type(target_type)
+      if not src or not src.player then return end
+      pcall(orig_rssp, self, target_type)
+    end
+  end
+end
+local function _bb_guard_graphic_guide(m)
+  if type(m) == 'table' and m.play_cir_video and not m._bb_video_guarded then
+    m._bb_video_guarded = true
+    local orig_play = m.play_cir_video
+    m.play_cir_video = function(self, video_path)
+      local ok, err = pcall(orig_play, self, video_path)
+      if not ok then
+        UnityEngine.Debug.LogWarning('[BBHost] Guarded graphic_guide_main.play_cir_video: ' .. tostring(err))
+      end
+    end
+  end
+end
+_G._bb_set_radio_visual = function(tog, selected)
+  if not tog then return end
+  tog:SetIsOnWithoutNotify(selected)
+  tog.interactable = not selected
+  if tog.graphic then
+    tog.graphic.gameObject:SetActive(selected)
+  end
+  local chk = tog.transform:Find('Check')
+  if chk then
+    chk.gameObject:SetActive(selected)
+  end
+end
+local function _bb_inject_action_cam_setting(ui_obj)
+  if not ui_obj or not ui_obj.v_uiobjects then return end
+  local page = ui_obj.v_uiobjects.PageOther
+  local _bb_syncing_toggles = false
+  local function _bb_sync_3d_toggles(togShoulder, togDep, tog3d)
+    _bb_syncing_toggles = true
+    local is3d = (CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1)
+    if is3d then
+      _G._bb_set_radio_visual(togShoulder, false)
+      _G._bb_set_radio_visual(togDep, false)
+      _G._bb_set_radio_visual(tog3d, true)
+    else
+      if tog3d then
+        tog3d:SetIsOnWithoutNotify(false)
+        tog3d.interactable = true
+        if tog3d.graphic then tog3d.graphic.gameObject:SetActive(false) end
+        local chk = tog3d.transform:Find('Check')
+        if chk then chk.gameObject:SetActive(false) end
+      end
+      if togShoulder then togShoulder.interactable = (not togShoulder.isOn) end
+      if togDep then togDep.interactable = (not togDep.isOn) end
+    end
+    _bb_syncing_toggles = false
+  end
+  local cvt = ui_obj.v_uiobjects.CameraViewType or ui_obj.v_uiobjects.CameraViewType_
+  if not cvt then return end
+  local layout = cvt.transform:Find('Layout')
+  if not layout then return end
+  local shoulderGO = ui_obj.v_uiobjects.CameraViewType_Shoulder
+  if not shoulderGO then
+    local st = layout:Find('CameraViewType_Shoulder_')
+    if st then shoulderGO = st.gameObject end
+  end
+  local depGO = ui_obj.v_uiobjects.CameraViewType_Depression
+  if not depGO then
+    local dt = layout:Find('CameraViewType_Depression_')
+    if dt then depGO = dt.gameObject end
+  end
+  if not shoulderGO then return end
+  local togShoulder = shoulderGO:GetComponent(typeof(CS.UnityEngine.UI.Toggle))
+  local togDep = depGO and depGO:GetComponent(typeof(CS.UnityEngine.UI.Toggle)) or nil
+  local existing = layout:Find('CameraViewType_3DView_')
+  if existing then
+    local tog3d = existing:GetComponent(typeof(CS.UnityEngine.UI.Toggle))
+    _bb_sync_3d_toggles(togShoulder, togDep, tog3d)
+    return
+  end
+  do
+    local rt = shoulderGO:GetComponent(typeof(CS.UnityEngine.RectTransform))
+    local rectStr = rt and string.format('%.0fx%.0f', rt.rect.width, rt.rect.height) or 'nil'
+    local cg = shoulderGO:GetComponentInParent(typeof(CS.UnityEngine.CanvasGroup))
+    local cgStr = cg and string.format('blocks=%s,int=%s', tostring(cg.blocksRaycasts), tostring(cg.interactable)) or 'none'
+    local grs = shoulderGO:GetComponentsInChildren(typeof(CS.UnityEngine.UI.Graphic), true)
+    local gList = {}
+    if grs then
+      for i = 0, grs.Length - 1 do
+        table.insert(gList, grs[i].gameObject.name .. ':' .. tostring(grs[i].raycastTarget))
+      end
+    end
+    CS.UnityEngine.Debug.Log(string.format('[BBHost-3DView] Shoulder diag: rect=%s tog_int=%s group=%s cg=(%s) graphics=[%s]',
+      rectStr,
+      tostring(togShoulder and togShoulder.interactable),
+      tostring(togShoulder and togShoulder.group and togShoulder.group.gameObject.name or 'nil'),
+      cgStr,
+      table.concat(gList, ',')))
+  end
+  local clone = CS.UnityEngine.Object.Instantiate(shoulderGO, layout)
+  clone.name = 'CameraViewType_3DView_'
+  clone:SetActive(true)
+  clone.transform:SetSiblingIndex(2)
+  local kong = layout:Find('Kong')
+  if kong then kong.gameObject:SetActive(false) end
+  local labelTr = clone.transform:Find('Label')
+  if labelTr then
+    local uText = labelTr:GetComponent(typeof(CS.UnityEngine.UI.Text))
+    if uText then uText.text = '3D View' end
+    if CS.TMPro and CS.TMPro.TMP_Text then
+      local tText = labelTr:GetComponent(typeof(CS.TMPro.TMP_Text))
+      if tText then tText.text = '3D View' end
+    end
+  end
+  local sels = clone:GetComponentsInChildren(typeof(CS.UnityEngine.UI.Selectable), true)
+  if sels then
+    for i = 0, sels.Length - 1 do
+      sels[i].interactable = true
+    end
+  end
+  local cgs = clone:GetComponentsInChildren(typeof(CS.UnityEngine.CanvasGroup), true)
+  if cgs then
+    for i = 0, cgs.Length - 1 do
+      cgs[i].blocksRaycasts = true
+      cgs[i].interactable = true
+      cgs[i].alpha = 1
+    end
+  end
+  local grs = clone:GetComponentsInChildren(typeof(CS.UnityEngine.UI.Graphic), true)
+  if grs then
+    for i = 0, grs.Length - 1 do
+      if grs[i].gameObject.name ~= 'Label' then
+        grs[i].raycastTarget = true
+      end
+    end
+  end
+  local oldTriggers = clone:GetComponents(typeof(CS.UnityEngine.EventSystems.EventTrigger))
+  if oldTriggers then
+    for i = 0, oldTriggers.Length - 1 do
+      CS.UnityEngine.Object.Destroy(oldTriggers[i])
+    end
+  end
+  local tog3d = clone:GetComponent(typeof(CS.UnityEngine.UI.Toggle))
+  if tog3d then
+    tog3d.group = nil
+    tog3d.interactable = true
+    tog3d.onValueChanged = CS.UnityEngine.UI.Toggle.ToggleEvent()
+  end
+  if not _bb_syncing_toggles then
+    -- Only wire PointerClick EventTriggers once when CameraViewType_3DView_ is first injected
+  end
+  local function _bb_add_pointer_click(go, cb)
+    if not go then return end
+    local et = go:GetComponent(typeof(CS.UnityEngine.EventSystems.EventTrigger))
+    if not et then et = go:AddComponent(typeof(CS.UnityEngine.EventSystems.EventTrigger)) end
+    local entry = CS.UnityEngine.EventSystems.EventTrigger.Entry()
+    entry.eventID = CS.UnityEngine.EventSystems.EventTriggerType.PointerClick
+    entry.callback:AddListener(function(ev) cb() end)
+    et.triggers:Add(entry)
+  end
+  local function _bb_on_click_3d()
+    if _bb_syncing_toggles then return end
+    CS.UnityEngine.PlayerPrefs.SetInt('BB_3DView', 1)
+    CS.UnityEngine.PlayerPrefs.Save()
+    if BattleSettingMgr and Config and Config.SETTING and Config.SETTING.CAMERA_VIEW_TYPE then
+      pcall(function() BattleSettingMgr:set_camera_view_type(Config.SETTING.CAMERA_VIEW_TYPE.SHOULDER) end)
+    end
+    if Global and Global.camera and Config and Config.CAMERA_VIEW_TYPE then
+      Global.camera.v_camera_mode = Config.CAMERA_VIEW_TYPE.SHOULDER
+    end
+    _bb_sync_3d_toggles(togShoulder, togDep, tog3d)
+    if _G._bb_sync_basic_attack_keybind then pcall(_G._bb_sync_basic_attack_keybind) end
+    if _G._bb_refresh_active_fight_hud then _G._bb_refresh_active_fight_hud() end
+    CS.UnityEngine.Debug.Log('[BBHost-3DView] Selected 3D View (BB_3DView=1)')
+  end
+  local function _bb_on_click_free()
+    if _bb_syncing_toggles then return end
+    CS.UnityEngine.PlayerPrefs.SetInt('BB_3DView', 0)
+    CS.UnityEngine.PlayerPrefs.Save()
+    _bb_sync_3d_toggles(togShoulder, togDep, tog3d)
+    if _G._bb_sync_basic_attack_keybind then pcall(_G._bb_sync_basic_attack_keybind) end
+    if _G._bb_refresh_active_fight_hud then _G._bb_refresh_active_fight_hud() end
+    CS.UnityEngine.Debug.Log('[BBHost-3DView] Selected Free View (BB_3DView=0)')
+  end
+  local function _bb_on_click_dep()
+    if _bb_syncing_toggles then return end
+    CS.UnityEngine.PlayerPrefs.SetInt('BB_3DView', 0)
+    CS.UnityEngine.PlayerPrefs.Save()
+    _bb_sync_3d_toggles(togShoulder, togDep, tog3d)
+    if _G._bb_sync_basic_attack_keybind then pcall(_G._bb_sync_basic_attack_keybind) end
+    if _G._bb_refresh_active_fight_hud then _G._bb_refresh_active_fight_hud() end
+    CS.UnityEngine.Debug.Log('[BBHost-3DView] Selected Top-Down View (BB_3DView=0)')
+  end
+  _bb_add_pointer_click(clone, _bb_on_click_3d)
+  _bb_add_pointer_click(shoulderGO, _bb_on_click_free)
+  _bb_add_pointer_click(depGO, _bb_on_click_dep)
+  _bb_sync_3d_toggles(togShoulder, togDep, tog3d)
+  local layoutRt = layout:GetComponent(typeof(CS.UnityEngine.RectTransform))
+  if layoutRt then
+    CS.UnityEngine.UI.LayoutRebuilder.ForceRebuildLayoutImmediate(layoutRt)
+  end
+  CS.UnityEngine.Debug.Log('[BBHost-3DView] Injected 3D View option into CameraViewType_')
+end
+
+local function _bb_inject_3d_sens_sliders(ui_obj)
+  if not ui_obj or not ui_obj.v_uiobjects then return end
+  local page = ui_obj.v_uiobjects.PageOther
+  if not page then return end
+  local comp = ui_obj.v_uicompents
+  local baseSld = comp and (comp.CameraSensitivitySlider_sld or comp.CameraSensitivitySlider)
+  if not baseSld then
+    local slds = page:GetComponentsInChildren(typeof(CS.UnityEngine.UI.Slider), true)
+    if slds then
+      for i = 0, slds.Length - 1 do
+        local s = slds[i]
+        if s and string.find(s.gameObject.name, 'CameraSensitivity', 1, true) then
+          baseSld = s
+          break
+        end
+      end
+    end
+  end
+  if not baseSld then return end
+  local tr = baseSld.transform
+  local baseRow = nil
+  local contentTr = nil
+  while tr and tr.parent do
+    if tr.parent.name == 'Content' or tr.parent == page.transform then
+      baseRow = tr.gameObject
+      contentTr = tr.parent
+      break
+    end
+    tr = tr.parent
+  end
+  if not baseRow or not contentTr then return end
+
+  local function _bb_disable_lang_comp(go)
+    local mbs = go:GetComponents(typeof(CS.UnityEngine.MonoBehaviour))
+    if mbs then
+      for i = 0, mbs.Length - 1 do
+        local mb = mbs[i]
+        if mb then
+          local tn = tostring(mb:GetType().Name)
+          if string.find(tn, 'Lang', 1, true) or string.find(tn, 'Local', 1, true) then
+            mb.enabled = false
+          end
+        end
+      end
+    end
+  end
+
+  local function _bb_setup_sens_row(rowName, labelText, prefKey, siblingOffset, isX)
+    local existing = contentTr:Find(rowName)
+    if existing then return end
+    local clone = CS.UnityEngine.Object.Instantiate(baseRow, contentTr)
+    clone.name = rowName
+    clone:SetActive(true)
+    clone.transform:SetSiblingIndex(baseRow.transform:GetSiblingIndex() + siblingOffset)
+
+    local sld = clone:GetComponentInChildren(typeof(CS.UnityEngine.UI.Slider), true)
+    if not sld then return end
+    sld.onValueChanged:RemoveAllListeners()
+    sld.wholeNumbers = true
+    sld.minValue = 1
+    sld.maxValue = 30
+
+    local valTxt = nil
+    local labelTxt = nil
+    local tmps = clone:GetComponentsInChildren(typeof(CS.TMPro.TMP_Text), true)
+    if tmps then
+      for i = 0, tmps.Length - 1 do
+        local t = tmps[i]
+        if t then
+          local nm = t.gameObject.name
+          if string.find(nm, 'Data', 1, true) or string.find(nm, 'Num', 1, true) or string.find(nm, 'Val', 1, true) or tonumber(t.text) ~= nil then
+            valTxt = t
+          elseif not labelTxt then
+            labelTxt = t
+          end
+        end
+      end
+    end
+    if not valTxt or not labelTxt then
+      local uis = clone:GetComponentsInChildren(typeof(CS.UnityEngine.UI.Text), true)
+      if uis then
+        for i = 0, uis.Length - 1 do
+          local t = uis[i]
+          if t then
+            local nm = t.gameObject.name
+            if not valTxt and (string.find(nm, 'Data', 1, true) or string.find(nm, 'Num', 1, true) or string.find(nm, 'Val', 1, true) or tonumber(t.text) ~= nil) then
+              valTxt = t
+            elseif not labelTxt then
+              labelTxt = t
+            end
+          end
+        end
+      end
+    end
+    if labelTxt then
+      _bb_disable_lang_comp(labelTxt.gameObject)
+      labelTxt.text = labelText
+    end
+
+    local curVal = CS.UnityEngine.PlayerPrefs.GetFloat(prefKey, 1.0)
+    if curVal < 0.1 or curVal > 3.0 then curVal = 1.0 end
+    sld:SetValueWithoutNotify(CS.UnityEngine.Mathf.RoundToInt(curVal * 10))
+    if valTxt then valTxt.text = string.format('%.1f', curVal) end
+
+    local function _apply(v)
+      local iv = math.max(1, math.min(30, math.floor(v + 0.5)))
+      local fv = iv / 10.0
+      if valTxt then valTxt.text = string.format('%.1f', fv) end
+      CS.UnityEngine.PlayerPrefs.SetFloat(prefKey, fv)
+      CS.UnityEngine.PlayerPrefs.Save()
+      local sx = isX and fv or CS.UnityEngine.PlayerPrefs.GetFloat('BB_3DSensX', 1.0)
+      local sy = isX and CS.UnityEngine.PlayerPrefs.GetFloat('BB_3DSensY', 1.0) or fv
+      if CS.HostBootstrap and CS.HostBootstrap.BBHostBehaviour and CS.HostBootstrap.BBHostBehaviour.Set3DSensitivity then
+        CS.HostBootstrap.BBHostBehaviour.Set3DSensitivity(sx, sy)
+      end
+    end
+    sld.onValueChanged:AddListener(_apply)
+
+    local btns = clone:GetComponentsInChildren(typeof(CS.UnityEngine.UI.Button), true)
+    if btns then
+      local redBtn, addBtn = nil, nil
+      for i = 0, btns.Length - 1 do
+        local b = btns[i]
+        if b then
+          local bn = b.gameObject.name
+          if string.find(bn, 'Reduce', 1, true) or string.find(bn, 'Sub', 1, true) or string.find(bn, 'Minus', 1, true) then
+            redBtn = b
+          elseif string.find(bn, 'Add', 1, true) or string.find(bn, 'Plus', 1, true) then
+            addBtn = b
+          end
+        end
+      end
+      if redBtn then
+        redBtn.onClick:RemoveAllListeners()
+        redBtn.onClick:AddListener(function() sld.value = math.max(1, sld.value - 1) end)
+      end
+      if addBtn then
+        addBtn.onClick:RemoveAllListeners()
+        addBtn.onClick:AddListener(function() sld.value = math.min(30, sld.value + 1) end)
+      end
+    end
+    CS.UnityEngine.Debug.Log('[BBHost-3DView] Injected sensitivity slider: ' .. rowName .. ' (' .. string.format('%.1f', curVal) .. ')')
+  end
+
+  _bb_setup_sens_row('BB_3DSensX_Row', '3D View Sensitivity X', 'BB_3DSensX', 1, true)
+  _bb_setup_sens_row('BB_3DSensY_Row', '3D View Sensitivity Y', 'BB_3DSensY', 2, false)
+  local crt = contentTr:GetComponent(typeof(CS.UnityEngine.RectTransform))
+  if crt then CS.UnityEngine.UI.LayoutRebuilder.ForceRebuildLayoutImmediate(crt) end
+end
+
+-- === Display Mode (Borderless vs Windowed) + Native Resolution Lock ===
+local _bb_syncing_display = false
+local function _bb_set_txt(tr, text)
+  if not tr then return end
+  if CS.TMPro and CS.TMPro.TMP_Text then
+    local t = tr:GetComponent(typeof(CS.TMPro.TMP_Text))
+    if t then t.text = text; return end
+  end
+  local u = tr:GetComponent(typeof(CS.UnityEngine.UI.Text))
+  if u then u.text = text end
+end
+local function _bb_get_txt(tr)
+  if not tr then return '' end
+  if CS.TMPro and CS.TMPro.TMP_Text then
+    local t = tr:GetComponent(typeof(CS.TMPro.TMP_Text))
+    if t then return t.text or '' end
+  end
+  local u = tr:GetComponent(typeof(CS.UnityEngine.UI.Text))
+  return u and (u.text or '') or ''
+end
+
+local function _bb_apply_display_mode_lua(isWindowed, w, h)
+  local natW = CS.UnityEngine.Display.main.systemWidth
+  local natH = CS.UnityEngine.Display.main.systemHeight
+  if isWindowed then
+    local ww = math.min(w or CS.UnityEngine.PlayerPrefs.GetInt('BB_WinResW', 1600), natW)
+    local wh = math.min(h or CS.UnityEngine.PlayerPrefs.GetInt('BB_WinResH', 900), natH)
+    if ww < 640 then ww = 1600 end
+    if wh < 480 then wh = 900 end
+    CS.UnityEngine.PlayerPrefs.SetInt('BB_DisplayMode', 1)
+    CS.UnityEngine.PlayerPrefs.SetInt('BB_WinResW', ww)
+    CS.UnityEngine.PlayerPrefs.SetInt('BB_WinResH', wh)
+    CS.UnityEngine.PlayerPrefs.Save()
+  else
+    CS.UnityEngine.PlayerPrefs.SetInt('BB_DisplayMode', 0)
+    CS.UnityEngine.PlayerPrefs.Save()
+  end
+  if CS.HostBootstrap and CS.HostBootstrap.BBHostBehaviour and CS.HostBootstrap.BBHostBehaviour.Instance then
+    CS.HostBootstrap.BBHostBehaviour.Instance:ApplyDisplayModeFromPrefs()
+  end
+end
+
+_G._bb_reapply_display_mode = function()
+  local isWin = (CS.UnityEngine.PlayerPrefs.GetInt('BB_DisplayMode', 0) == 1)
+  _bb_apply_display_mode_lua(isWin)
+end
+
+local function _bb_sync_display_mode_ui(ui_obj)
+  if not ui_obj or not ui_obj.v_uiobjects then return end
+  local dm = ui_obj._bb_display_mode_go
+  local resRow = ui_obj._bb_res_row_go
+  local isWin = (CS.UnityEngine.PlayerPrefs.GetInt('BB_DisplayMode', 0) == 1)
+  local natW = CS.UnityEngine.Display.main.systemWidth
+  local natH = CS.UnityEngine.Display.main.systemHeight
+  if dm then
+    _bb_syncing_display = true
+    local bTog = dm.transform:Find('ShadowLayout/DisplayMode_Borderless_')
+    local wTog = dm.transform:Find('ShadowLayout/DisplayMode_Windowed_')
+    if bTog then _G._bb_set_radio_visual(bTog:GetComponent(typeof(CS.UnityEngine.UI.Toggle)), not isWin) end
+    if wTog then _G._bb_set_radio_visual(wTog:GetComponent(typeof(CS.UnityEngine.UI.Toggle)), isWin) end
+    _bb_syncing_display = false
+  end
+  -- Hide legacy SetQualityForWin_ dropdown and old Resolution_ row completely
+  local sq = ui_obj.v_uiobjects.SetQualityForWin or (ui_obj.v_object and ui_obj.v_object.transform:Find('SafeArea/Page/ModeQuality_/Scroll View/Viewport/Content/Resolution_/ResolutionLayout/SetQualityForWin_'))
+  if sq then
+    local sqGo = sq.gameObject or sq
+    sqGo:SetActive(false)
+  end
+  local oldResRow = ui_obj.v_uiobjects.Resolution or (dm and dm.transform.parent and dm.transform.parent:Find('Resolution_'))
+  if oldResRow then
+    local oldGo = oldResRow.gameObject or oldResRow
+    oldGo:SetActive(false)
+  end
+  if resRow then
+    local cg = resRow:GetComponent(typeof(CS.UnityEngine.CanvasGroup))
+    if not cg then cg = resRow:AddComponent(typeof(CS.UnityEngine.CanvasGroup)) end
+    local titleTr = resRow.transform:Find('Title')
+    if titleTr then
+      local tComp = titleTr:GetComponentInChildren(typeof(CS.TMPro.TMP_Text), true) or titleTr:GetComponentInChildren(typeof(CS.UnityEngine.UI.Text), true)
+      if tComp then
+        tComp.text = isWin and 'Resolution' or string.format('Resolution (%dx%d Native)', natW, natH)
+      end
+    end
+    local ww = math.min(CS.UnityEngine.PlayerPrefs.GetInt('BB_WinResW', 1600), natW)
+    local wh = math.min(CS.UnityEngine.PlayerPrefs.GetInt('BB_WinResH', 900), natH)
+    if not isWin then
+      cg.alpha = 0.5
+      cg.interactable = false
+      cg.blocksRaycasts = false
+      ww, wh = natW, natH
+    else
+      cg.alpha = 1.0
+      cg.interactable = true
+      cg.blocksRaycasts = true
+    end
+    local sLayout = resRow.transform:Find('ShadowLayout')
+    if sLayout and ui_obj._bb_res_opts then
+      _bb_syncing_display = true
+      for _, opt in ipairs(ui_obj._bb_res_opts) do
+        local isSel = (opt.w == ww and opt.h == wh)
+        _G._bb_set_radio_visual(opt.tog, isSel)
+      end
+      _bb_syncing_display = false
+    end
+  end
+end
+
+local function _bb_inject_display_mode_setting(ui_obj)
+  if not ui_obj or not ui_obj.v_uiobjects then return end
+  if ui_obj._bb_display_mode_go then
+    _bb_sync_display_mode_ui(ui_obj)
+    return
+  end
+  local sqRow = ui_obj.v_uiobjects.ShadowQuality
+  if not sqRow then return end
+  local content = sqRow.transform.parent
+  if not content then return end
+  local existing = content:Find('DisplayMode_')
+  if existing then
+    ui_obj._bb_display_mode_go = existing.gameObject
+    local er = content:Find('BB_ResolutionRow_')
+    if er then ui_obj._bb_res_row_go = er.gameObject end
+    _bb_sync_display_mode_ui(ui_obj)
+    return
+  end
+  local clone = CS.UnityEngine.Object.Instantiate(sqRow, content)
+  clone.name = 'DisplayMode_'
+  clone:SetActive(true)
+  local resRow = content:Find('Resolution_')
+  if resRow then
+    clone.transform:SetSiblingIndex(resRow:GetSiblingIndex())
+  else
+    clone.transform:SetSiblingIndex(1)
+  end
+  ui_obj._bb_display_mode_go = clone
+  local titleTr = clone.transform:Find('Title')
+  if titleTr then
+    local tComp = titleTr:GetComponentInChildren(typeof(CS.TMPro.TMP_Text), true) or titleTr:GetComponentInChildren(typeof(CS.UnityEngine.UI.Text), true)
+    if tComp then tComp.text = 'Display Mode' end
+  end
+  local sLayout = clone.transform:Find('ShadowLayout')
+  if sLayout then
+    local opt1 = sLayout:Find('ShadowLow_') or sLayout:GetChild(0)
+    local opt2 = sLayout:Find('ShadowMid_') or sLayout:GetChild(1)
+    for i = 0, sLayout.childCount - 1 do
+      local c = sLayout:GetChild(i)
+      if c ~= opt1 and c ~= opt2 then c.gameObject:SetActive(false) end
+    end
+    local function _setup_dm_opt(optTr, newName, labelText, isWinOpt)
+      if not optTr then return end
+      optTr.gameObject.name = newName
+      optTr.gameObject:SetActive(true)
+      local lbl = optTr:Find('Label')
+      if lbl then _bb_set_txt(lbl, labelText) end
+      local tog = optTr:GetComponent(typeof(CS.UnityEngine.UI.Toggle))
+      if tog then
+        tog.group = nil
+        tog.interactable = true
+        tog.onValueChanged = CS.UnityEngine.UI.Toggle.ToggleEvent()
+      end
+      local oldEt = optTr.gameObject:GetComponents(typeof(CS.UnityEngine.EventSystems.EventTrigger))
+      if oldEt then
+        for j = 0, oldEt.Length - 1 do CS.UnityEngine.Object.Destroy(oldEt[j]) end
+      end
+      local et = optTr.gameObject:AddComponent(typeof(CS.UnityEngine.EventSystems.EventTrigger))
+      local entry = CS.UnityEngine.EventSystems.EventTrigger.Entry()
+      entry.eventID = CS.UnityEngine.EventSystems.EventTriggerType.PointerClick
+      entry.callback:AddListener(function(ev)
+        if _bb_syncing_display then return end
+        _bb_apply_display_mode_lua(isWinOpt)
+        _bb_sync_display_mode_ui(ui_obj)
+      end)
+      et.triggers:Add(entry)
+    end
+    _setup_dm_opt(opt1, 'DisplayMode_Borderless_', 'Borderless', false)
+    _setup_dm_opt(opt2, 'DisplayMode_Windowed_', 'Windowed', true)
+  end
+
+  -- Build brand-new PC Resolution row replacing SetQualityForWin_
+  local rClone = CS.UnityEngine.Object.Instantiate(sqRow, content)
+  rClone.name = 'BB_ResolutionRow_'
+  rClone:SetActive(true)
+  rClone.transform:SetSiblingIndex(clone.transform:GetSiblingIndex() + 1)
+  ui_obj._bb_res_row_go = rClone
+  local rLayout = rClone.transform:Find('ShadowLayout')
+  if rLayout then
+    local natW = CS.UnityEngine.Display.main.systemWidth
+    local natH = CS.UnityEngine.Display.main.systemHeight
+    local candidates = { {1280,720}, {1366,768}, {1600,900}, {1920,1080}, {2560,1440}, {3840,2160} }
+    local valid = {}
+    for _, wh in ipairs(candidates) do
+      if wh[1] <= natW and wh[2] <= natH then table.insert(valid, wh) end
+    end
+    if #valid == 0 then table.insert(valid, {natW, natH}) end
+    local tmpl = (rLayout:Find('ShadowLow_') or rLayout:GetChild(0)).gameObject
+    while rLayout.childCount < #valid do
+      CS.UnityEngine.Object.Instantiate(tmpl, rLayout)
+    end
+    for i = 0, rLayout.childCount - 1 do
+      rLayout:GetChild(i).gameObject:SetActive(false)
+    end
+    ui_obj._bb_res_opts = {}
+    for idx, wh in ipairs(valid) do
+      local optTr = rLayout:GetChild(idx - 1)
+      local optGo = optTr.gameObject
+      local rw, rh = wh[1], wh[2]
+      optGo.name = string.format('BB_Res_%dx%d', rw, rh)
+      optGo:SetActive(true)
+      local lbl = optTr:Find('Label')
+      if lbl then _bb_set_txt(lbl, string.format('%dx%d', rw, rh)) end
+      local tog = optGo:GetComponent(typeof(CS.UnityEngine.UI.Toggle))
+      if tog then
+        tog.group = nil
+        tog.interactable = true
+        tog.onValueChanged = CS.UnityEngine.UI.Toggle.ToggleEvent()
+      end
+      local oldEt = optGo:GetComponents(typeof(CS.UnityEngine.EventSystems.EventTrigger))
+      if oldEt then
+        for j = 0, oldEt.Length - 1 do CS.UnityEngine.Object.Destroy(oldEt[j]) end
+      end
+      local et = optGo:AddComponent(typeof(CS.UnityEngine.EventSystems.EventTrigger))
+      local entry = CS.UnityEngine.EventSystems.EventTrigger.Entry()
+      entry.eventID = CS.UnityEngine.EventSystems.EventTriggerType.PointerClick
+      entry.callback:AddListener(function(ev)
+        if _bb_syncing_display then return end
+        if CS.UnityEngine.PlayerPrefs.GetInt('BB_DisplayMode', 0) ~= 1 then return end
+        CS.UnityEngine.Debug.Log(string.format('[BBHost-Display] Resolution -> %dx%d', rw, rh))
+        _bb_apply_display_mode_lua(true, rw, rh)
+        _bb_sync_display_mode_ui(ui_obj)
+      end)
+      et.triggers:Add(entry)
+      table.insert(ui_obj._bb_res_opts, { w = rw, h = rh, tog = tog })
+    end
+  end
+
+  _bb_sync_display_mode_ui(ui_obj)
+  local cRt = content:GetComponent(typeof(CS.UnityEngine.RectTransform))
+  if cRt then CS.UnityEngine.UI.LayoutRebuilder.ForceRebuildLayoutImmediate(cRt) end
+  CS.UnityEngine.Debug.Log('[BBHost-Display] Injected Display Mode + PC Resolution selector into Graphic settings')
+end
+
+local function _bb_guard_battle_setting(m)
+  if type(m) ~= 'table' or m._bb_setting_guarded then return end
+  m._bb_setting_guarded = true
+  if m.ui_on_show then
+    local orig_show = m.ui_on_show
+    m.ui_on_show = function(self, ...)
+      orig_show(self, ...)
+      if _G._bb_sync_basic_attack_keybind then pcall(_G._bb_sync_basic_attack_keybind) end
+      local ok, err = pcall(_bb_inject_action_cam_setting, self)
+      if not ok then
+        CS.UnityEngine.Debug.LogWarning('[BBHost-3DView] Settings inject err: ' .. tostring(err))
+      end
+      local okS, errS = pcall(_bb_inject_3d_sens_sliders, self)
+      if not okS then
+        CS.UnityEngine.Debug.LogWarning('[BBHost-3DView] Sens inject err: ' .. tostring(errS))
+      end
+      local ok2, err2 = pcall(_bb_inject_display_mode_setting, self)
+      if not ok2 then
+        CS.UnityEngine.Debug.LogWarning('[BBHost-Display] Inject err: ' .. tostring(err2))
+      end
+    end
+  end
+  if m.ui_on_hide then
+    local orig_hide = m.ui_on_hide
+    m.ui_on_hide = function(self, ...)
+      orig_hide(self, ...)
+      if _G._bb_reapply_display_mode then pcall(_G._bb_reapply_display_mode) end
+      if _G._bb_sync_basic_attack_keybind then pcall(_G._bb_sync_basic_attack_keybind) end
+      if _G._bb_refresh_active_fight_hud then _G._bb_refresh_active_fight_hud() end
+    end
+  end
+  for _, fnName in ipairs({'refresh', 'refresh_view', 'refresh_other_view', 'refresh_graphic_view', 'refresh_resolution_panle', 'refresh_gpg_page', 'BtnSave', 'RestLocalSettingInfo'}) do
+    if type(m[fnName]) == 'function' then
+      local orig_fn = m[fnName]
+      m[fnName] = function(self, ...)
+        local r = orig_fn(self, ...)
+        if fnName == 'BtnSave' or fnName == 'refresh_resolution_panle' then
+          if _G._bb_reapply_display_mode then pcall(_G._bb_reapply_display_mode) end
+        end
+        pcall(_bb_inject_action_cam_setting, self)
+        pcall(_bb_inject_3d_sens_sliders, self)
+        pcall(_bb_inject_display_mode_setting, self)
+        if _G._bb_sync_basic_attack_keybind then pcall(_G._bb_sync_basic_attack_keybind) end
+        if _G._bb_refresh_active_fight_hud then _G._bb_refresh_active_fight_hud() end
+        return r
+      end
+    end
+  end
+end
+_G._bb_get_gameplay_block_reason = function()
+  if not Global or not Global.gamemode or not Global.gamemode:gmode_is_game() then return 'not_in_game' end
+  if SceneMgr and SceneMgr:check_main_scene() then return 'main_scene' end
+  if not Global.camera then return 'no_camera' end
+  if StoryMgr and StoryMgr.is_playing_full_screen_story and StoryMgr:is_playing_full_screen_story() then return 'story' end
+  if not UIMgr then return 'no_uimanager' end
+  local cur_ui = UIMgr:get_cur_show_ui_name()
+  if cur_ui ~= 'fight' then return 'ui=' .. tostring(cur_ui) end
+  local overlays = {'ui_guide', 'graphic_guide_main', 'waiting', 'reconnecting', 'battle_setting', 'battle_setting_main', 'battle_bag4', 'ui_player_exit_tip', 'story', 'ui_timeline', 'ui_blackfade', 'ui_black_fade', 'black_fade'}
+  for _, name in ipairs(overlays) do
+    if UIMgr:try_get_visible_ui(name) then return 'overlay=' .. name end
+  end
+  return ''
+end
+_G._bb_is_action_cam_gameplay = function()
+  return _G._bb_get_gameplay_block_reason() == ''
+end
+_G._bb_is_free_view_gameplay = function()
+  if _G._bb_get_gameplay_block_reason() ~= '' then return false end
+  local cam = Global and Global.camera
+  if not cam or not Config or not Config.CAMERA_VIEW_TYPE then return false end
+  if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1 then
+    if cam.v_camera_mode ~= Config.CAMERA_VIEW_TYPE.SHOULDER then
+      cam.v_camera_mode = Config.CAMERA_VIEW_TYPE.SHOULDER
+    end
+    if cam.v_allow_rotation ~= nil then cam.v_allow_rotation = true end
+  end
+  return cam.v_camera_mode == Config.CAMERA_VIEW_TYPE.SHOULDER
+end
+_G._bb_3d_zoom = CS.UnityEngine.PlayerPrefs.GetFloat('BB_3DZoom', 5.2)
+if _G._bb_3d_zoom < 1.5 or _G._bb_3d_zoom > 12.0 then _G._bb_3d_zoom = 5.2 end
+_G._bb_apply_cam_zoom = function(cam, z, snapCur)
+  if not cam then return end
+  cam.v_disable_camera_distance_correct = true
+  if cam.stop_distance_correct then cam:stop_distance_correct() end
+  if cam.v_pinch_distance ~= nil then cam.v_pinch_distance = z end
+  if cam.v_target_distance ~= nil then cam.v_target_distance = z end
+  if cam.v_target_val ~= nil then cam.v_target_val = z end
+  if snapCur and cam.v_cur_distance ~= nil then cam.v_cur_distance = z end
+  if cam.update_cache_camera_info then
+    pcall(cam.update_cache_camera_info, cam, cam.v_camera_height, z)
+  end
+end
+_G._bb_hook_camera_mod = function()
+  local mod = package and package.loaded and (package.loaded['obj.camera'] or package.loaded['obj/camera'])
+  if type(mod) ~= 'table' and Global and Global.camera then
+    local mt = getmetatable(Global.camera)
+    if type(mt) == 'table' then mod = type(mt.__index) == 'table' and mt.__index or mt end
+  end
+  if type(mod) == 'table' and not mod._bb_zoom_mod_hooked then
+    mod._bb_zoom_mod_hooked = true
+    if mod.move_correct_distance_on_shouldermode then
+      local orig_mc = mod.move_correct_distance_on_shouldermode
+      mod.move_correct_distance_on_shouldermode = function(self, ...)
+        if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1 and Global and self == Global.camera then
+          return
+        end
+        return orig_mc(self, ...)
+      end
+    end
+    if mod.init_camera_info then
+      local orig_ici = mod.init_camera_info
+      mod.init_camera_info = function(self, ...)
+        local r = orig_ici(self, ...)
+        if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1 and Global and self == Global.camera then
+          _G._bb_apply_cam_zoom(self, _G._bb_3d_zoom or 5.2, true)
+        end
+        return r
+      end
+    end
+    if mod.set_camera_to_default_pos_in_shouldermode then
+      local orig_scd = mod.set_camera_to_default_pos_in_shouldermode
+      mod.set_camera_to_default_pos_in_shouldermode = function(self, ...)
+        local r = orig_scd(self, ...)
+        if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1 and Global and self == Global.camera then
+          _G._bb_apply_cam_zoom(self, _G._bb_3d_zoom or 5.2, true)
+        end
+        return r
+      end
+    end
+    if mod.check_camera_collider then
+      local orig_ccc = mod.check_camera_collider
+      mod.check_camera_collider = function(self, hit_distance, ...)
+        if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1 and Global and self == Global.camera then
+          local desired = _G._bb_3d_zoom or 5.2
+          self.v_disable_camera_distance_correct = true
+          if self.stop_distance_correct then self:stop_distance_correct() end
+          if type(hit_distance) == 'number' and hit_distance > 0 then
+            local safeHit = math.max(0.65, hit_distance - 0.15)
+            self.v_target_distance = math.min(desired, safeHit)
+            self._bb_colliding = true
+          else
+            self.v_target_distance = desired
+            self.v_target_val = desired
+            self._bb_colliding = false
+          end
+          self.v_is_collider = false
+          return
+        end
+        return orig_ccc(self, hit_distance, ...)
+      end
+    end
+    if mod._update_distance then
+      local orig_ud = mod._update_distance
+      mod._update_distance = function(self, ...)
+        if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1 and Global and self == Global.camera then
+          local dt = (Global and Global.elapsed) or CS.UnityEngine.Time.unscaledDeltaTime or 0.016
+          if dt < 0 then dt = 0 elseif dt > 0.1 then dt = 0.1 end
+          local desired = _G._bb_3d_zoom or 5.2
+          local cur = self.v_cur_distance or desired
+          local tgt = self.v_target_distance or desired
+          local speed = (tgt < cur) and (self._bb_colliding and 18.0 or 14.0) or 7.5
+          local alpha = 1.0 - math.exp(-speed * dt)
+          cur = cur + (tgt - cur) * alpha
+          self.v_cur_distance = cur
+          self.v_is_collider = false
+          return cur
+        end
+        return orig_ud(self, ...)
+      end
+    end
+    CS.UnityEngine.Debug.Log('[BBHost-3DView] Hooked obj.camera smooth zoom & ground collision')
+  end
+end
+_G._bb_set_3d_zoom = function(z)
+  _G._bb_3d_zoom = z
+  _G._bb_hook_camera_mod()
+  if Global and Global.camera then
+    _G._bb_apply_cam_zoom(Global.camera, z, false)
+  end
+end
+_G._bb_pan_camera = function(dx, dy, forceTune)
+  if not Global or not Global.camera then return end
+  _G._bb_hook_camera_mod()
+  local cam = Global.camera
+  local cfgId = cam.v_camera_cfg_id
+  local modeChanged = Config and Config.CAMERA_VIEW_TYPE and cam.v_camera_mode ~= Config.CAMERA_VIEW_TYPE.SHOULDER
+  if modeChanged then
+    cam.v_camera_mode = Config.CAMERA_VIEW_TYPE.SHOULDER
+  end
+  if not cam._bb_3d_tuned or cam._bb_tuned_cfg_id ~= cfgId or modeChanged or forceTune then
+    local wasTuned = cam._bb_3d_tuned
+    cam._bb_3d_tuned = true
+    cam._bb_tuned_cfg_id = cfgId
+    if cam.v_min_angle_x then cam.v_min_angle_x = math.min(cam.v_min_angle_x, -25) end
+    if cam.v_max_angle_x then cam.v_max_angle_x = math.max(cam.v_max_angle_x, 55) end
+    if cam.v_target_euler then
+      cam.v_target_euler.x = 18
+      if cam._clamp_euler then pcall(cam._clamp_euler, cam, cam.v_target_euler) end
+    end
+    local z = _G._bb_3d_zoom or 5.2
+    cam.v_disable_camera_distance_correct = true
+    if cam.stop_distance_correct then cam:stop_distance_correct() end
+    if cam.v_pinch_distance ~= nil then cam.v_pinch_distance = z end
+    if cam.v_target_distance ~= nil then cam.v_target_distance = z end
+    if cam.v_target_val ~= nil then cam.v_target_val = z end
+    if cam.v_cur_distance ~= nil then cam.v_cur_distance = z end
+    if cam.update_cache_camera_info then
+      pcall(cam.update_cache_camera_info, cam, cam.v_camera_height, z)
+    end
+    CS.UnityEngine.Debug.Log(wasTuned
+      and ('[BBHost-3DView] Re-applied 3D View camera tuning after transition (cfg=' .. tostring(cfgId) .. ')')
+      or '[BBHost-3DView] Engaged 3D View camera tuning')
+  end
+  if cam.v_allow_rotation ~= nil then cam.v_allow_rotation = true end
+  if cam.v_swipe_rotation_x ~= nil and cam.v_swipe_rotation_x == 0 then cam.v_swipe_rotation_x = 0.25 end
+  if cam.v_swipe_rotation_y ~= nil and cam.v_swipe_rotation_y == 0 then cam.v_swipe_rotation_y = 0.25 end
+  cam.v_need_fix_rotation = false
+  if cam.v_swipe_protect_time ~= nil then cam.v_swipe_protect_time = 0.5 end
+  if cam.v_stop_correct_time ~= nil then cam.v_stop_correct_time = 0.5 end
+  if (dx ~= 0 or dy ~= 0) and cam.on_touch_swipe then
+    cam:on_touch_swipe(dx, dy)
+  end
+end
+_G._bb_pan_free_view = function(dx, dy)
+  if not Global or not Global.camera then return end
+  local cam = Global.camera
+  if not Config or not Config.CAMERA_VIEW_TYPE or cam.v_camera_mode ~= Config.CAMERA_VIEW_TYPE.SHOULDER then return end
+  cam.v_need_fix_rotation = false
+  if cam.v_swipe_protect_time ~= nil then cam.v_swipe_protect_time = 0.5 end
+  if cam.v_stop_correct_time ~= nil then cam.v_stop_correct_time = 0.5 end
+  if (dx ~= 0 or dy ~= 0) and cam.on_touch_swipe then
+    cam:on_touch_swipe(dx, dy)
+  end
+end
+_G._bb_pan_camera_end = function()
+  if Global and Global.camera and Global.camera.on_touch_swipe_end then
+    Global.camera:on_touch_swipe_end()
+  end
+end
+_G._bb_check_camera_transition = function()
+  if _G._bb_get_gameplay_block_reason and _G._bb_get_gameplay_block_reason() ~= '' then return false end
+  if not Global or not Global.camera then return false end
+  _G._bb_hook_camera_mod()
+  local cam = Global.camera
+  local triggered = false
+  if _G._bb_last_cam_ref ~= cam then
+    _G._bb_last_cam_ref = cam
+    triggered = true
+    if cam.set_camera_id and not cam._bb_set_cam_hooked then
+      cam._bb_set_cam_hooked = true
+      local orig_sci = cam.set_camera_id
+      cam.set_camera_id = function(self, ...)
+        _G._bb_cam_transition_pending = true
+        return orig_sci(self, ...)
+      end
+    end
+    if cam.set_scene_camera and not cam._bb_set_sc_hooked then
+      cam._bb_set_sc_hooked = true
+      local orig_ssc = cam.set_scene_camera
+      cam.set_scene_camera = function(self, ...)
+        _G._bb_cam_transition_pending = true
+        return orig_ssc(self, ...)
+      end
+    end
+  end
+  if _G._bb_cam_transition_pending then
+    _G._bb_cam_transition_pending = false
+    triggered = true
+  end
+  local fadeVis = UIMgr and ((UIMgr.try_get_visible_ui and (UIMgr:try_get_visible_ui('ui_black_fade') or UIMgr:try_get_visible_ui('black_fade'))) ~= nil)
+  if fadeVis then
+    _G._bb_was_fade_vis = true
+  elseif _G._bb_was_fade_vis then
+    _G._bb_was_fade_vis = false
+    triggered = true
+  end
+  if Config and Config.CAMERA_VIEW_TYPE and cam.v_camera_mode ~= Config.CAMERA_VIEW_TYPE.SHOULDER then
+    triggered = true
+  end
+  if cam.v_allow_rotation == false then
+    triggered = true
+  end
+  if cam._bb_tuned_cfg_id ~= cam.v_camera_cfg_id then
+    triggered = true
+  end
+  return triggered
+end
+_G._bb_cam_diag_str = function()
+  if not Global or not Global.camera then return 'no_cam' end
+  local cam = Global.camera
+  return string.format('mode=%s allowRot=%s cfg=%s pinch=%s',
+    tostring(cam.v_camera_mode), tostring(cam.v_allow_rotation),
+    tostring(cam.v_camera_cfg_id), tostring(cam.v_pinch_distance))
+end
+_G._bb_cutscene_exit_diag = function()
+  local cur_ui = UIMgr and UIMgr.get_cur_show_ui_name and UIMgr:get_cur_show_ui_name() or 'nil'
+  local vis = {}
+  local check_uis = {'fight', 'story', 'ui_timeline', 'ui_blackfade', 'uistory'}
+  if UIMgr and UIMgr.try_get_visible_ui then
+    for _, n in ipairs(check_uis) do
+      local ok, u = pcall(function() return UIMgr:try_get_visible_ui(n) end)
+      if ok and u then
+        local a = ''
+        pcall(function()
+          if u.v_black_canvas_grp then a = string.format('(alpha=%.2f)', u.v_black_canvas_grp.alpha)
+          elseif u.v_object then
+            local cg = u.v_object:GetComponent('CanvasGroup')
+            if cg then a = string.format('(alpha=%.2f)', cg.alpha) end
+          end
+          if n == 'uistory' and u.v_uiobjects then
+            local dbg = u.v_uiobjects.DestroyBg
+            local bbg = u.v_uiobjects.BlackBg
+            local eb = u.v_uiobjects.ExtraBgMask
+            a = a .. string.format('[dbg=%s,bbg=%s,eb=%s]',
+              tostring(dbg and dbg.activeInHierarchy),
+              tostring(bbg and bbg.activeInHierarchy),
+              tostring(eb and eb.activeInHierarchy))
+          end
+        end)
+        table.insert(vis, n .. a)
+      end
+    end
+  end
+  local dis_cnt = UIMgr and UIMgr.v_disable_camera_count or -1
+  local wcam_act = 'nil'
+  pcall(function()
+    if UIMgr and UIMgr.get_world_camera_obj then
+      local w = UIMgr:get_world_camera_obj()
+      if w then wcam_act = tostring(w.activeInHierarchy) end
+    end
+  end)
+  local gcam = 'nil'
+  if Global and Global.camera then
+    local c = Global.camera
+    local obj_act = c.v_camera_obj and tostring(c.v_camera_obj.activeInHierarchy) or 'nil'
+    local cam_en = c.v_camera and tostring(c.v_camera.enabled) or 'nil'
+    gcam = string.format('objAct=%s camEn=%s mode=%s', obj_act, cam_en, tostring(c.v_camera_mode))
+  end
+  local st = StoryMgr and StoryMgr.is_playing_story and tostring(StoryMgr:is_playing_story()) or 'nil'
+  local tl = TimeLineSeqPlayer and tostring(TimeLineSeqPlayer.IS_PLAY_TIMELINE) or 'nil'
+  local fs_lost = SceneMgr and tostring(SceneMgr.v_fs_connect_lost) or 'nil'
+  local vid = VideoMgr and tostring(VideoMgr.v_playing) or 'nil'
+  local dfe = (Global and Global.scene_mgr and Global.scene_mgr.v_scene_logic and Global.scene_mgr.v_scene_logic.v_delay_fight_end_data ~= nil) and 'true' or 'false'
+  return string.format('cur_ui=%s vis=[%s] disCam=%s wcamAct=%s gcam={%s} story=%s tl=%s fsLost=%s vid=%s delayFightEnd=%s',
+    tostring(cur_ui), table.concat(vis, ','), tostring(dis_cnt), wcam_act, gcam, st, tl, fs_lost, vid, dfe)
+end
+_G._bb_check_post_cutscene_stuck = function()
+  if not UIMgr or not UIMgr.get_cur_show_ui_name then return '' end
+  if UIMgr:get_cur_show_ui_name() ~= 'fight' then return '' end
+  if StoryMgr and StoryMgr.is_playing_story and StoryMgr:is_playing_story() then return '' end
+  if TimeLineSeqPlayer and TimeLineSeqPlayer.IS_PLAY_TIMELINE then return '' end
+  local fixes = {}
+  if UIMgr.try_get_visible_ui then
+    local ok, bf = pcall(function() return UIMgr:try_get_visible_ui('ui_blackfade') end)
+    if ok and bf then
+      local alpha = 1
+      pcall(function() if bf.v_black_canvas_grp then alpha = bf.v_black_canvas_grp.alpha end end)
+      if alpha > 0.05 then
+        pcall(function() bf:ui_hide() end)
+        table.insert(fixes, string.format('hid_ui_blackfade(alpha=%.2f)', alpha))
+      end
+    end
+    local ok_us, us = pcall(function() return UIMgr:try_get_visible_ui('uistory') end)
+    if ok_us and us then
+      local alpha = 1
+      pcall(function()
+        if us.v_object then
+          local cg = us.v_object:GetComponent('CanvasGroup')
+          if cg then alpha = cg.alpha end
+        end
+      end)
+      local vis_flag = true
+      pcall(function() if us.visible then vis_flag = us:visible() end end)
+      if vis_flag or alpha > 0.05 then
+        pcall(function()
+          if us.v_uiobjects and us.v_uiobjects.DestroyBg then
+            us.v_uiobjects.DestroyBg:SetActiveEx(false)
+          end
+          us:ui_hide()
+        end)
+        table.insert(fixes, string.format('hid_uistory(alpha=%.2f)', alpha))
+      end
+    end
+    local ok_tl, utl = pcall(function() return UIMgr:try_get_visible_ui('ui_timeline') end)
+    if ok_tl and utl then
+      pcall(function() utl:ui_hide() end)
+      table.insert(fixes, 'hid_ui_timeline')
+    end
+  end
+  if UIMgr.v_disable_camera_count and UIMgr.v_disable_camera_count > 0 then
+    table.insert(fixes, 'reset_disable_camera_count=' .. tostring(UIMgr.v_disable_camera_count))
+    UIMgr.v_disable_camera_count = 0
+    if UIMgr.check_enable_camera then pcall(function() UIMgr:check_enable_camera() end) end
+  end
+  pcall(function()
+    if UIMgr.get_world_camera_obj then
+      local w = UIMgr:get_world_camera_obj()
+      if w and not w.activeInHierarchy then
+        w:SetActive(true)
+        table.insert(fixes, 'activated_world_camera_obj')
+      end
+    end
+  end)
+  if Global and Global.camera then
+    local c = Global.camera
+    local need = false
+    pcall(function()
+      if (c.v_camera_obj and not c.v_camera_obj.activeInHierarchy) or (c.v_camera and not c.v_camera.enabled) then
+        need = true
+      end
+    end)
+    if need then
+      pcall(function() if c.set_active then c:set_active(true) end end)
+      pcall(function() if c.set_enable_camera then c:set_enable_camera(true) end end)
+      table.insert(fixes, 'restored_Global_camera')
+    end
+  end
+  if _G._bb_flush_pending_settle and _G._bb_flush_pending_settle() then
+    table.insert(fixes, 'flushed_pending_settle')
+  end
+  return table.concat(fixes, ', ')
+end
+
+-- === 3D View Combat HUD, Joystick Hide & MB1 Basic Attack ===
+local function _bb_to_key_int(k)
+  if type(k) == 'number' then return k end
+  if k == nil then return -1 end
+  local ok, n = pcall(function() return CS.System.Convert.ToInt32(k) end)
+  if ok and type(n) == 'number' then return n end
+  local s = tostring(k)
+  if string.find(s, 'Mouse0') then return 323 end
+  if string.find(s, 'Space') then return 32 end
+  return -1
+end
+
+local function _bb_get_basic_attack_key()
+  local k = CS.UnityEngine.KeyCode.Space
+  if BattleSettingMgr and BattleSettingMgr.v_local_setting_info and BattleSettingMgr.v_local_setting_info.button_basic_attack then
+    k = BattleSettingMgr.v_local_setting_info.button_basic_attack
+  end
+  if BattleSettingMgr and BattleSettingMgr.get_keycode_inputcode_map then
+    local ok, map = pcall(function() return BattleSettingMgr:get_keycode_inputcode_map() end)
+    if ok and map then
+      if not map[k] and type(k) == 'userdata' then
+        local ok2, ik = pcall(function() return CS.System.Convert.ToInt32(k) end)
+        if ok2 and ik and map[ik] then k = ik end
+      end
+      if not map[k] then
+        if map[CS.UnityEngine.KeyCode.Space] then k = CS.UnityEngine.KeyCode.Space
+        elseif map[32] then k = 32 end
+      end
+    end
+  end
+  return k
+end
+
+local function _bb_is_mouse0_key(keycode)
+  if keycode == 323 or keycode == CS.UnityEngine.KeyCode.Mouse0 then return true end
+  local s = tostring(keycode)
+  return s == '323' or string.find(s, 'Mouse0') ~= nil
+end
+
+_G._bb_is_mouse0_attack_allowed = function()
+  if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) ~= 1 then return true end
+  if not _G._bb_is_action_cam_gameplay() then return false end
+  return CS.UnityEngine.Cursor.lockState == CS.UnityEngine.CursorLockMode.Locked
+end
+
+local _bb_syncing_keybind = false
+local function _bb_apply_basic_attack_key(targetInt, reason)
+  if not BattleSettingMgr then return end
+  local info = BattleSettingMgr.v_local_setting_info or (BattleSettingMgr.get_local_setting_info and BattleSettingMgr:get_local_setting_info())
+  if not info then return end
+  local curVal = info.button_basic_attack
+  local curInt = _bb_to_key_int(curVal)
+  if curInt == targetInt then return end
+  local newVal = targetInt
+  if type(curVal) ~= 'number' then
+    if targetInt == 323 then
+      newVal = CS.UnityEngine.KeyCode.Mouse0
+    elseif targetInt == 32 then
+      newVal = CS.UnityEngine.KeyCode.Space
+    else
+      local ok, enumVal = pcall(function() return CS.UnityEngine.KeyCode.__CastFrom(targetInt) end)
+      if ok and enumVal then newVal = enumVal end
+    end
+  end
+  _bb_syncing_keybind = true
+  info.button_basic_attack = newVal
+  if BattleSettingMgr.v_pre_local_setting_info then
+    BattleSettingMgr.v_pre_local_setting_info.button_basic_attack = newVal
+  end
+  if BattleSettingMgr._update_input_setting then pcall(function() BattleSettingMgr:_update_input_setting() end) end
+  if BattleSettingMgr._update_input_map then pcall(function() BattleSettingMgr:_update_input_map() end) end
+  if BattleSettingMgr.save_keyboard_setting then pcall(function() BattleSettingMgr:save_keyboard_setting() end) end
+  if BattleSettingMgr.save_local_setting_info then pcall(function() BattleSettingMgr:save_local_setting_info() end) end
+  if MsgGame and Const and Const.MSG_UPDATE_INPUT_SETTING then
+    pcall(function() MsgGame:mq_publish2(Const.MSG_UPDATE_INPUT_SETTING) end)
+  end
+  _bb_syncing_keybind = false
+  CS.UnityEngine.Debug.Log(string.format('[BBHost-HUD] BasicAttack keybind: %d -> %d (%s)', curInt, targetInt, tostring(reason)))
+end
+
+_G._bb_sync_basic_attack_keybind = function()
+  if _bb_syncing_keybind or not BattleSettingMgr then return end
+  local info = BattleSettingMgr.v_local_setting_info or (BattleSettingMgr.get_local_setting_info and BattleSettingMgr:get_local_setting_info())
+  if not info then return end
+  local is3d = (CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1)
+  if is3d then
+    local saved = CS.UnityEngine.PlayerPrefs.GetInt('BB_SavedBasicAttackKey', -1)
+    if saved < 0 then
+      local curInt = _bb_to_key_int(info.button_basic_attack)
+      if curInt == 323 then curInt = 32 end
+      CS.UnityEngine.PlayerPrefs.SetInt('BB_SavedBasicAttackKey', curInt)
+      CS.UnityEngine.PlayerPrefs.Save()
+    end
+    _bb_apply_basic_attack_key(323, '3D View')
+  else
+    local saved = CS.UnityEngine.PlayerPrefs.GetInt('BB_SavedBasicAttackKey', -1)
+    if saved > 0 and saved ~= 323 then
+      _bb_apply_basic_attack_key(saved, 'Restore non-3D')
+      CS.UnityEngine.PlayerPrefs.SetInt('BB_SavedBasicAttackKey', -1)
+      CS.UnityEngine.PlayerPrefs.Save()
+    end
+  end
+end
+
+_G._bb_handle_stage_escape = function()
+  if not Global or not Global.gamemode or not Global.gamemode:gmode_is_game() then return false end
+  if SceneMgr and SceneMgr:check_main_scene() then return false end
+  if not UIMgr then return false end
+  local closeOrder = {'ui_player_exit_tip', 'battle_setting', 'battle_setting_main', 'graphic_guide_main', 'ui_guide', 'battle_bag4'}
+  for _, name in ipairs(closeOrder) do
+    local ui = UIMgr:try_get_visible_ui(name)
+    if ui then
+      if ui.ui_hide then
+        pcall(function() ui:ui_hide() end)
+      elseif UIMgr.try_hide_ui then
+        pcall(function() UIMgr:try_hide_ui(name) end)
+      end
+      CS.UnityEngine.Debug.Log('[BBHost-Escape] Closed stage menu: ' .. name)
+      return true
+    end
+  end
+  local cur_ui = UIMgr:get_cur_show_ui_name()
+  if cur_ui == 'fight' then
+    local fui = UIMgr:try_get_visible_ui('fight')
+    local clicked = false
+    if fui and fui.v_uiobjects then
+      local btnGo = fui.v_uiobjects.Button_Pause or fui.v_uiobjects.Pause
+      if btnGo then
+        local btn = btnGo:GetComponent(typeof(CS.UnityEngine.UI.Button))
+        if btn and btn.onClick then
+          pcall(function() btn.onClick:Invoke() end)
+          clicked = true
+        end
+      end
+    end
+    if not clicked and UIMgr.get_ui then
+      local bag = UIMgr:get_ui('battle_bag4')
+      if bag and bag.ui_show then pcall(function() bag:ui_show() end) end
+    end
+    CS.UnityEngine.Debug.Log('[BBHost-Escape] Opened in-stage Pause Menu (battle_bag4)')
+    return true
+  end
+  return false
+end
+
+_G._bb_lua_mouse0_held = false
+local _bb_key_diag_count = 0
+local function _bb_guard_input_mgr(m)
+  if type(m) ~= 'table' or m._bb_input_guarded then return end
+  m._bb_input_guarded = true
+  if m.on_click_escape then
+    m._bb_orig_on_click_escape = m.on_click_escape
+    m.on_click_escape = function(self, ...)
+      if _G._bb_handle_stage_escape and _G._bb_handle_stage_escape() then
+        return
+      end
+      return m._bb_orig_on_click_escape(self, ...)
+    end
+  end
+  if m.on_key then
+    m._bb_orig_on_key = m.on_key
+    m.on_key = function(self, keycode, ...)
+      if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1 then
+        local kInt = _bb_to_key_int(keycode)
+        local allowed = _G._bb_is_mouse0_attack_allowed()
+        if _bb_key_diag_count < 10 and (kInt == 323 or kInt == 113 or kInt == 101 or kInt == 114 or kInt == 118 or kInt == 304 or kInt == 32) then
+          _bb_key_diag_count = _bb_key_diag_count + 1
+          CS.UnityEngine.Debug.Log(string.format('[BBHost-KeyDiag] on_key(%s, int=%d) allowed=%s lock=%s',
+            tostring(keycode), kInt, tostring(allowed), tostring(CS.UnityEngine.Cursor.lockState)))
+        end
+        if _bb_is_mouse0_key(keycode) then
+          if not allowed then return end
+          _G._bb_lua_mouse0_held = true
+        elseif _G._bb_is_action_cam_gameplay() and kInt == 32 then
+          return
+        end
+      end
+      return m._bb_orig_on_key(self, keycode, ...)
+    end
+  end
+  if m.on_key_up then
+    m._bb_orig_on_key_up = m.on_key_up
+    m.on_key_up = function(self, keycode, ...)
+      local kInt = _bb_to_key_int(keycode)
+      if kInt == 27 and _G._bb_handle_stage_escape and _G._bb_handle_stage_escape() then
+        return
+      end
+      if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1 then
+        if _bb_is_mouse0_key(keycode) then
+          _G._bb_lua_mouse0_held = false
+        elseif _G._bb_is_action_cam_gameplay() and kInt == 32 then
+          return
+        end
+      end
+      return m._bb_orig_on_key_up(self, keycode, ...)
+    end
+  end
+  CS.UnityEngine.Debug.Log('[BBHost-HUD] Guarded InputMgr (3D View MB1 safety gate + stage Escape)')
+end
+
+_G._bb_basic_attack_down = function()
+  if _G._bb_lua_mouse0_held then return end
+  local im = (Global and Global.input_mgr) or (package and package.loaded and package.loaded['manager.input.input_mgr'])
+  if not im then return end
+  if not im._bb_input_guarded then _bb_guard_input_mgr(im) end
+  _G._bb_lua_mouse0_held = true
+  local atkKey = _bb_get_basic_attack_key()
+  if _bb_key_diag_count < 10 then
+    _bb_key_diag_count = _bb_key_diag_count + 1
+    CS.UnityEngine.Debug.Log(string.format('[BBHost-KeyDiag] MB1 down -> orig_on_key(%s, int=%d)', tostring(atkKey), _bb_to_key_int(atkKey)))
+  end
+  local fn = im._bb_orig_on_key or im.on_key
+  if fn then fn(im, atkKey) end
+end
+
+_G._bb_basic_attack_up = function()
+  if not _G._bb_lua_mouse0_held then return end
+  _G._bb_lua_mouse0_held = false
+  local im = (Global and Global.input_mgr) or (package and package.loaded and package.loaded['manager.input.input_mgr'])
+  if not im then return end
+  if not im._bb_input_guarded then _bb_guard_input_mgr(im) end
+  local fn = im._bb_orig_on_key_up or im.on_key_up
+  if fn then fn(im, _bb_get_basic_attack_key()) end
+end
+
+local function _bb_find_pctouch_info(btnGo)
+  if not btnGo then return nil, nil, nil end
+  local tr = btnGo.transform
+  local pct = nil
+  for i = 0, tr.childCount - 1 do
+    local c = tr:GetChild(i)
+    if string.sub(c.name, 1, 7) == 'PCTouch' then
+      pct = c
+      break
+    end
+  end
+  if not pct then return nil, nil, nil end
+  local bg = pct:Find('TouchBg')
+  local txtTr = bg and bg:Find('TouchText') or pct:Find('TouchText')
+  local txtComp = nil
+  if txtTr then
+    if CS.TMPro and CS.TMPro.TMP_Text then txtComp = txtTr:GetComponent(typeof(CS.TMPro.TMP_Text)) end
+    if not txtComp then txtComp = txtTr:GetComponent(typeof(CS.UnityEngine.UI.Text)) end
+  end
+  return pct, bg, txtComp
+end
+
+local function _bb_apply_fight_hud(ui_obj)
+  if not ui_obj or not ui_obj.v_uiobjects then return end
+  local is3d = (CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1)
+
+  -- 1. Hide/Restore Left-Side Mobile Virtual Joystick without disabling WASD
+  local pj = ui_obj.v_uiobjects.PanelJoystick
+  if not pj and ui_obj.v_object then
+    local t = ui_obj.v_object.transform:Find('SafeArea/JoystickContent_/PanelJoystick_')
+    if t then pj = t.gameObject end
+  end
+  if pj then
+    local cg = pj:GetComponent(typeof(CS.UnityEngine.CanvasGroup))
+    if not ui_obj._bb_joy_cached then
+      ui_obj._bb_joy_cached = true
+      if cg then
+        ui_obj._bb_joy_orig = { had = true, alpha = cg.alpha, interactable = cg.interactable, blocks = cg.blocksRaycasts }
+      else
+        ui_obj._bb_joy_orig = { had = false, alpha = 1, interactable = true, blocks = true }
+      end
+    end
+    if is3d then
+      if not cg then cg = pj:AddComponent(typeof(CS.UnityEngine.CanvasGroup)) end
+      cg.alpha = 0
+      cg.interactable = false
+      cg.blocksRaycasts = false
+    else
+      if cg and ui_obj._bb_joy_orig then
+        cg.alpha = ui_obj._bb_joy_orig.alpha
+        cg.interactable = ui_obj._bb_joy_orig.interactable
+        cg.blocksRaycasts = ui_obj._bb_joy_orig.blocks
+      end
+    end
+  end
+
+  -- 2. Diagnostic dump + Cache original transforms of bottom-right skill buttons (never overwrite if 3D View is already applied)
+  local btnNames = { 'Btn_skill3', 'Btn_skill1', 'Btn_skill8', 'Btn_skill4', 'Btn_skill5', 'Btn_skill7', 'Btn_skill2' }
+  if not ui_obj._bb_hud_orig and not ui_obj._bb_hud_applied_3d then
+    ui_obj._bb_hud_orig = {}
+    local diag = {}
+    for _, bname in ipairs(btnNames) do
+      local go = ui_obj.v_uiobjects[bname]
+      if go then
+        local rt = go:GetComponent(typeof(CS.UnityEngine.RectTransform))
+        local pct, bg, txtComp = _bb_find_pctouch_info(go)
+        local pctRt = pct and pct:GetComponent(typeof(CS.UnityEngine.RectTransform)) or nil
+        local bgRt = bg and bg:GetComponent(typeof(CS.UnityEngine.RectTransform)) or nil
+        ui_obj._bb_hud_orig[bname] = {
+          amin = rt.anchorMin, amax = rt.anchorMax, pivot = rt.pivot,
+          apos = rt.anchoredPosition, scale = rt.localScale,
+          pct_amin = pctRt and pctRt.anchorMin or nil,
+          pct_amax = pctRt and pctRt.anchorMax or nil,
+          pct_pivot = pctRt and pctRt.pivot or nil,
+          pct_apos = pctRt and pctRt.anchoredPosition or nil,
+          pct_scale = pctRt and pctRt.localScale or nil,
+          bg_sd = bgRt and bgRt.sizeDelta or nil,
+          txt = txtComp and txtComp.text or nil
+        }
+        table.insert(diag, string.format('%s(act=%s,parent=%s,anc=(%.1f,%.1f),pos=(%.1f,%.1f),sz=(%.0f,%.0f),sc=(%.2f,%.2f),pct=%s)',
+          bname, tostring(go.activeSelf), tostring(go.transform.parent and go.transform.parent.name),
+          rt.anchorMin.x, rt.anchorMin.y, rt.anchoredPosition.x, rt.anchoredPosition.y,
+          rt.sizeDelta.x, rt.sizeDelta.y, rt.localScale.x, rt.localScale.y,
+          tostring(pct and pct.name or 'nil')))
+      end
+    end
+    CS.UnityEngine.Debug.Log('[BBHost-HUD] Bottom-right buttons diag: ' .. table.concat(diag, ' | '))
+  end
+
+  -- 3. Apply or Restore PC Action Bar + MB1 Keycap
+  local barOrder = {
+    { name = 'Btn_skill3', scale = 0.78, label = nil },
+    { name = 'Btn_skill1', scale = 0.56, label = 'MB1' },
+    { name = 'Btn_skill8', scale = 0.78, label = nil, onlyIfActive = true },
+    { name = 'Btn_skill4', scale = 0.78, label = nil },
+    { name = 'Btn_skill5', scale = 0.78, label = nil },
+    { name = 'Btn_skill7', scale = 0.95, label = nil },
+  }
+
+  if is3d then
+    local activeSlots = {}
+    for _, spec in ipairs(barOrder) do
+      local go = ui_obj.v_uiobjects[spec.name]
+      if go and (not spec.onlyIfActive or go.activeSelf) then
+        table.insert(activeSlots, { go = go, spec = spec })
+      end
+    end
+    local count = #activeSlots
+    local baseX = -125
+    local stepX = 118
+    local baseY = 108
+    for idx, item in ipairs(activeSlots) do
+      local go = item.go
+      local spec = item.spec
+      local rt = go:GetComponent(typeof(CS.UnityEngine.RectTransform))
+      local slotFromRight = count - idx
+      rt.anchorMin = CS.UnityEngine.Vector2(1, 0)
+      rt.anchorMax = CS.UnityEngine.Vector2(1, 0)
+      rt.pivot = CS.UnityEngine.Vector2(0.5, 0.5)
+      rt.localScale = CS.UnityEngine.Vector3(spec.scale, spec.scale, 1)
+      rt.anchoredPosition = CS.UnityEngine.Vector2(baseX - slotFromRight * stepX, baseY)
+
+      local pct, bg, txtComp = _bb_find_pctouch_info(go)
+      if pct then
+        local pctRt = pct:GetComponent(typeof(CS.UnityEngine.RectTransform))
+        if pctRt then
+          local inv = 0.85 / spec.scale
+          pctRt.anchorMin = CS.UnityEngine.Vector2(0.5, 0.5)
+          pctRt.anchorMax = CS.UnityEngine.Vector2(0.5, 0.5)
+          pctRt.pivot = CS.UnityEngine.Vector2(0.5, 0.5)
+          pctRt.localScale = CS.UnityEngine.Vector3(inv, inv, 1)
+          pctRt.anchoredPosition = CS.UnityEngine.Vector2(-15 * inv, -(rt.sizeDelta.y * 0.5) - (22 / spec.scale))
+        end
+        if spec.label and txtComp then
+          txtComp.text = spec.label
+          if bg then
+            local bgRt = bg:GetComponent(typeof(CS.UnityEngine.RectTransform))
+            if bgRt and bgRt.sizeDelta.x < 78 then
+              bgRt.sizeDelta = CS.UnityEngine.Vector2(78, bgRt.sizeDelta.y)
+            end
+          end
+        end
+      end
+    end
+    if ui_obj._bb_hud_applied_3d ~= true then
+      ui_obj._bb_hud_applied_3d = true
+      CS.UnityEngine.Debug.Log('[BBHost-HUD] Applied 3D View HUD')
+    end
+  else
+    for bname, orig in pairs(ui_obj._bb_hud_orig) do
+      local go = ui_obj.v_uiobjects[bname]
+      if go then
+        local rt = go:GetComponent(typeof(CS.UnityEngine.RectTransform))
+        rt.anchorMin = orig.amin
+        rt.anchorMax = orig.amax
+        rt.pivot = orig.pivot
+        rt.anchoredPosition = orig.apos
+        rt.localScale = orig.scale
+        local pct, bg, txtComp = _bb_find_pctouch_info(go)
+        if pct then
+          local pctRt = pct:GetComponent(typeof(CS.UnityEngine.RectTransform))
+          if pctRt and orig.pct_apos then
+            pctRt.anchorMin = orig.pct_amin
+            pctRt.anchorMax = orig.pct_amax
+            pctRt.pivot = orig.pct_pivot
+            pctRt.anchoredPosition = orig.pct_apos
+            pctRt.localScale = orig.pct_scale
+          end
+          if bg and orig.bg_sd then
+            local bgRt = bg:GetComponent(typeof(CS.UnityEngine.RectTransform))
+            if bgRt then bgRt.sizeDelta = orig.bg_sd end
+          end
+          if bname == 'Btn_skill1' and txtComp then
+            local atkLabel = 'Space'
+            if BattleSettingMgr and BattleSettingMgr.v_local_setting_info and BattleSettingMgr.v_local_setting_info.button_basic_attack and BattleSettingMgr.keycode_to_string then
+              local okS, s = pcall(function() return BattleSettingMgr:keycode_to_string(BattleSettingMgr.v_local_setting_info.button_basic_attack) end)
+              if okS and s and s ~= '' then atkLabel = s end
+            end
+            txtComp.text = atkLabel
+          end
+        end
+      end
+    end
+    if BattleSettingMgr and BattleSettingMgr._update_input_setting then
+      pcall(function() BattleSettingMgr:_update_input_setting() end)
+    end
+    if MsgGame and Const and Const.MSG_UPDATE_INPUT_SETTING then
+      pcall(function() MsgGame:mq_publish2(Const.MSG_UPDATE_INPUT_SETTING) end)
+    end
+    if ui_obj._bb_hud_applied_3d == true then
+      ui_obj._bb_hud_applied_3d = false
+      CS.UnityEngine.Debug.Log('[BBHost-HUD] Restored mobile HUD')
+    end
+  end
+end
+
+_G._bb_refresh_active_fight_hud = function()
+  local fui = UIMgr and UIMgr:try_get_visible_ui('fight')
+  if fui then
+    local ok, err = pcall(_bb_apply_fight_hud, fui)
+    if not ok then CS.UnityEngine.Debug.LogWarning('[BBHost-HUD] Refresh err: ' .. tostring(err)) end
+  end
+end
+
+local function _bb_guard_fight_ui(m)
+  if type(m) ~= 'table' or m._bb_fight_guarded then return end
+  m._bb_fight_guarded = true
+  if m.ui_on_show then
+    local orig_show = m.ui_on_show
+    m.ui_on_show = function(self, ...)
+      orig_show(self, ...)
+      if _G._bb_sync_basic_attack_keybind then pcall(_G._bb_sync_basic_attack_keybind) end
+      local ok, err = pcall(_bb_apply_fight_hud, self)
+      if not ok then CS.UnityEngine.Debug.LogWarning('[BBHost-HUD] ui_on_show err: ' .. tostring(err)) end
+    end
+  end
+  for _, fnName in ipairs({'update_ui_visible', 'refresh_pc_touch', 'update_btn_layout'}) do
+    if type(m[fnName]) == 'function' then
+      local orig_fn = m[fnName]
+      m[fnName] = function(self, ...)
+        local r = orig_fn(self, ...)
+        pcall(_bb_apply_fight_hud, self)
+        return r
+      end
+    end
+  end
+end
+
+local function _bb_guard_battle_setting_mgr(m)
+  local mgr = (type(m) == 'table' and m) or BattleSettingMgr
+  if type(mgr) ~= 'table' or mgr._bb_bsm_guarded then return end
+  mgr._bb_bsm_guarded = true
+  for _, fnName in ipairs({'save_keyboard_setting', 'save_local_setting_info', 'save_online_setting_info', 'reset_local_setting_info_to_default', 'reset_setting_info_to_default'}) do
+    if type(mgr[fnName]) == 'function' then
+      local orig_fn = mgr[fnName]
+      mgr[fnName] = function(self, ...)
+        local r = orig_fn(self, ...)
+        if not _bb_syncing_keybind and CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1 then
+          if _G._bb_sync_basic_attack_keybind then pcall(_G._bb_sync_basic_attack_keybind) end
+          if _G._bb_refresh_active_fight_hud then _G._bb_refresh_active_fight_hud() end
+        end
+        return r
+      end
+    end
+  end
+end
+
+local function _bb_patch_login_version_label(ui)
+  if type(ui) == 'table' and ui.v_uicompents and ui.v_uicompents.EditionID_txt then
+    local ok, t = pcall(function() return ui.v_uicompents.EditionID_txt.text end)
+    if ok and type(t) == 'string' and string.find(t, 'GLAndroid', 1, true) then
+      ui.v_uicompents.EditionID_txt.text = string.gsub(t, 'GLAndroid', 'Windows.M7')
+    end
+  end
+  for _, goname in ipairs({'EditionID_', 'EditionID'}) do
+    local go = CS.UnityEngine.GameObject.Find(goname)
+    if go then
+      local txt = go:GetComponent(typeof(CS.UnityEngine.UI.Text)) or go:GetComponent(typeof(CS.TMPro.TMP_Text))
+      if txt and type(txt.text) == 'string' and string.find(txt.text, 'GLAndroid', 1, true) then
+        txt.text = string.gsub(txt.text, 'GLAndroid', 'Windows.M7')
+      end
+    end
+  end
+end
+local function _bb_guard_login_ui(m)
+  if type(m) == 'table' then
+    if m.ui_finish_load and not m._bb_login_ver_guarded then
+      m._bb_login_ver_guarded = true
+      local orig_fl = m.ui_finish_load
+      m.ui_finish_load = function(self, ...)
+        local r = orig_fl(self, ...)
+        _bb_patch_login_version_label(self)
+        return r
+      end
+    end
+    if m.ui_on_show and not m._bb_login_show_guarded then
+      m._bb_login_show_guarded = true
+      local orig_sh = m.ui_on_show
+      m.ui_on_show = function(self, ...)
+        local r = orig_sh(self, ...)
+        _bb_patch_login_version_label(self)
+        return r
+      end
+    end
+  end
+  if UIMgr and UIMgr.try_get_loaded_ui then
+    for _, un in ipairs({'login', 'uilogin', 'ui_login'}) do
+      local ok, lui = pcall(function() return UIMgr:try_get_loaded_ui(un) end)
+      if ok and lui then _bb_patch_login_version_label(lui) end
+    end
+  end
+  _bb_patch_login_version_label(nil)
+end
+
+local function _bb_guard_level_end_diag(modname, m)
+  local function log_le(msg)
+    CS.UnityEngine.Debug.Log('[BBHost-LevelEndDiag] ' .. tostring(msg))
+  end
+  if not _G._bb_flush_pending_settle then
+    _G._bb_flush_pending_settle = function()
+      local p = _G._bb_pending_settle
+      if not p then return false end
+      if StoryMgr and StoryMgr.is_playing_story and StoryMgr:is_playing_story() then return false end
+      if TimeLineSeqPlayer and TimeLineSeqPlayer.IS_PLAY_TIMELINE then return false end
+      _G._bb_pending_settle = nil
+      pcall(function()
+        if UIMgr and UIMgr.try_get_loaded_ui then
+          local us = UIMgr:try_get_loaded_ui('uistory')
+          if us and us.v_uiobjects and us.v_uiobjects.DestroyBg then
+            us.v_uiobjects.DestroyBg:SetActiveEx(false)
+          end
+        end
+        if UIMgr and UIMgr.try_destory_ui then UIMgr:try_destory_ui('uistory') end
+      end)
+      local chapter_id = nil
+      pcall(function()
+        if p.node_cfg and p.node_cfg.EpisodeId and ChapterMgr and ChapterMgr.get_chapter_by_episode then
+          local ch = ChapterMgr:get_chapter_by_episode(p.node_cfg.EpisodeId)
+          if ch then chapter_id = ch.Id end
+        end
+      end)
+      if TowerMgr and TowerMgr.long_chapter_exit then
+        log_le('Calling TowerMgr:long_chapter_exit(true, quit_cb, false) for replay node=' .. tostring(p.node_cfg and p.node_cfg.Id) .. ' chapter=' .. tostring(chapter_id))
+        local quit_cb = function()
+          log_le('long_chapter_exit quit_cb invoked; entering main scene chapter=' .. tostring(chapter_id))
+          pcall(function()
+            if chapter_id and UIMgr and UIMgr.set_main_scene_after_load_ui then
+              UIMgr:set_main_scene_after_load_ui('ui_chapter_detail', chapter_id)
+            end
+            if Global and Global.scene_mgr and Global.scene_mgr.on_enter_main_scene then
+              Global.scene_mgr:on_enter_main_scene()
+            end
+            if UIMgr and UIMgr.revert_cache_ui then
+              UIMgr:revert_cache_ui()
+            end
+          end)
+        end
+        local ok_ex, err_ex = pcall(function() TowerMgr:long_chapter_exit(true, quit_cb, false) end)
+        if not ok_ex then
+          log_le('TowerMgr:long_chapter_exit ERR: ' .. tostring(err_ex))
+          return false
+        end
+        return true
+      end
+      return false
+    end
+  end
+  if not _G._bb_check_pending_fight_end then
+    _G._bb_check_pending_fight_end = function()
+      local p = _G._bb_pending_fight_end
+      if not p then return false end
+      if os.clock() < p.deadline then return false end
+      _G._bb_pending_fight_end = nil
+      pcall(function()
+        local sl = SceneMgr and SceneMgr.get_scene_logic and SceneMgr:get_scene_logic()
+        local rm = (sl and sl.v_room) or (TowerMgr and TowerMgr.get_cur_room and TowerMgr:get_cur_room())
+        local cur_rid = rm and rm.v_room_id
+        local is_fe = false
+        if rm then
+          if rm.is_fight_end then is_fe = rm:is_fight_end() else is_fe = (rm.v_is_fight_end == true) end
+        end
+        if sl and rm and cur_rid ~= nil and cur_rid == p.room_id and not is_fe then
+          log_le(string.format('Server gs2c_fight_end timed out (2.0s) for room=%s; invoking SceneLogic:fight_end(true) locally', tostring(cur_rid)))
+          local ok_fe, err_fe = pcall(function() sl:fight_end(true) end)
+          if not ok_fe then
+            log_le('Local SceneLogic:fight_end(true) ERR: ' .. tostring(err_fe))
+          end
+        end
+      end)
+      return true
+    end
+  end
+  if (modname == 'gamelogic.story_mgr.story_mgr' or StoryMgr) and not _G._bb_led_story then
+    local sm = (type(m) == 'table' and m) or StoryMgr
+    if type(sm) == 'table' and sm.on_end then
+      _G._bb_led_story = true
+      if sm.on_start then
+        local orig_os = sm.on_start
+        sm.on_start = function(self, story_id, next_no_anim, is_delay_destroy, can_be_zero, no_skip_story, finish_cb, is_settle_story, ...)
+          log_le(string.format('StoryMgr.on_start id=%s delayDestroy=%s settle=%s', tostring(story_id), tostring(is_delay_destroy), tostring(is_settle_story)))
+          return orig_os(self, story_id, next_no_anim, is_delay_destroy, can_be_zero, no_skip_story, finish_cb, is_settle_story, ...)
+        end
+      end
+      local orig_oe = sm.on_end
+      sm.on_end = function(self, not_reset_bgm, ...)
+        local sid = self and self.v_story_id
+        local step = self and self.v_cur_step_id
+        local dd = self and self.v_is_delay_destroy_ids and sid and self.v_is_delay_destroy_ids[sid]
+        local ss = self and self.v_is_settle_story and sid and self.v_is_settle_story[sid]
+        local has_cb = self and self.v_story_end_cb_tb and sid and (self.v_story_end_cb_tb[sid] ~= nil)
+        local fs_lost = SceneMgr and SceneMgr.v_fs_connect_lost
+        local has_ex = TowerMgr and TowerMgr.get_has_exist and TowerMgr:get_has_exist()
+        local tb = debug and debug.traceback and string.gsub(debug.traceback('', 2) or '', '[\r\n]+', ' | ') or ''
+        if #tb > 160 then tb = string.sub(tb, 1, 160) end
+        log_le(string.format('StoryMgr.on_end id=%s step=%s delayDestroy=%s settle=%s hasEndCb=%s fsLost=%s hasExist=%s src=[%s]',
+          tostring(sid), tostring(step), tostring(dd), tostring(ss), tostring(has_cb), tostring(fs_lost), tostring(has_ex), tb))
+        if sid and type(step) == 'number' and SceneMgr and SceneMgr.get_scene_logic_runner and BehaviorMgr and BehaviorMgr.call_scene_logic_event_fun then
+          pcall(function()
+            local runner = SceneMgr:get_scene_logic_runner()
+            local cfg = runner and runner.GetEventCfg and runner:GetEventCfg(12)
+            if type(cfg) == 'table' then
+              local pending, seen = {}, {}
+              for _, ev in ipairs(cfg) do
+                if type(ev) == 'table' and type(ev.ConditionActions) == 'table' then
+                  for _, ca in ipairs(ev.ConditionActions) do
+                    if type(ca) == 'table' and ca.StoryId == sid and type(ca.StepId) == 'number' and ca.StepId > step and not seen[ca.StepId] then
+                      seen[ca.StepId] = true
+                      table.insert(pending, ca.StepId)
+                    end
+                  end
+                end
+              end
+              if #pending > 0 then
+                table.sort(pending)
+                for _, ps in ipairs(pending) do
+                  log_le(string.format('Firing skipped story step event sid=%s step=%s (ended at %s)', tostring(sid), tostring(ps), tostring(step)))
+                  BehaviorMgr:call_scene_logic_event_fun('on_story_begin', sid, ps)
+                  if SceneMgr.c2gs_call_scene then
+                    SceneMgr:c2gs_call_scene('on_story_begin', sid, ps, -1)
+                  end
+                end
+              end
+            end
+          end)
+        end
+        local r = orig_oe(self, not_reset_bgm, ...)
+        if _G._bb_flush_pending_settle then pcall(_G._bb_flush_pending_settle) end
+        return r
+      end
+    end
+  end
+  if (modname == 'manager.utility.timeline_seq_player' or TimeLineSeqPlayer) and not _G._bb_led_tl then
+    local tl = (type(m) == 'table' and m) or TimeLineSeqPlayer
+    if type(tl) == 'table' and tl.stop then
+      _G._bb_led_tl = true
+      local orig_stop = tl.stop
+      tl.stop = function(is_skip, force, ...)
+        log_le(string.format('TimeLineSeqPlayer.stop is_skip=%s force=%s playing=%s needFadeOut=%s',
+          tostring(is_skip), tostring(force), tostring(tl.PLAYING_TIMLINE), tostring(tl.need_fade_out)))
+        local r = orig_stop(is_skip, force, ...)
+        if _G._bb_flush_pending_settle then pcall(_G._bb_flush_pending_settle) end
+        return r
+      end
+    end
+  end
+  if (modname == 'manager.sound.video_mgr' or VideoMgr) and not _G._bb_led_vid then
+    local vm = (type(m) == 'table' and m) or VideoMgr
+    if type(vm) == 'table' and vm.on_play_video then
+      _G._bb_led_vid = true
+      local orig_pv = vm.on_play_video
+      vm.on_play_video = function(self, video_name, is_skip, end_cb, ...)
+        log_le(string.format('VideoMgr.on_play_video name=%s is_skip=%s hasCb=%s', tostring(video_name), tostring(is_skip), tostring(end_cb ~= nil)))
+        return orig_pv(self, video_name, is_skip, end_cb, ...)
+      end
+      if vm.stop then
+        local orig_vs = vm.stop
+        vm.stop = function(self, ...)
+          log_le('VideoMgr.stop cur=' .. tostring(self and self.v_cur_video_url))
+          return orig_vs(self, ...)
+        end
+      end
+    end
+  end
+  if (modname == 'manager.scene.scenemanager' or SceneMgr) and not _G._bb_led_sm then
+    local smgr = (type(m) == 'table' and m) or SceneMgr
+    if type(smgr) == 'table' and smgr.c2gs_call_scene then
+      _G._bb_led_sm = true
+      local orig_c2gs = smgr.c2gs_call_scene
+      smgr.c2gs_call_scene = function(self, method, ...)
+        local ms = tostring(method)
+        if ms == 'on_story_end' or ms == 'on_timeline_end' or ms == 'on_timeline_start' or ms == 'fight_end' or ms == 'pass_room' or (self and self.v_fs_connect_lost) then
+          local has_ex = TowerMgr and TowerMgr.get_has_exist and TowerMgr:get_has_exist()
+          local a1, a2, a3 = ...
+          if ms == 'fight_end' and a1 == true then
+            pcall(function()
+              local sl = self and self.get_scene_logic and self:get_scene_logic()
+              local rm = (sl and sl.v_room) or (TowerMgr and TowerMgr.get_cur_room and TowerMgr:get_cur_room())
+              local rid = rm and rm.v_room_id
+              if rid ~= nil then
+                _G._bb_pending_fight_end = { room_id = rid, is_win = true, deadline = os.clock() + 2.0 }
+                log_le(string.format('Armed gs2c_fight_end watchdog for room=%s (2.0s)', tostring(rid)))
+              end
+            end)
+          end
+          log_le(string.format('c2gs_call_scene method=%s args=(%s,%s,%s) fsLost=%s hasExist=%s',
+            ms, tostring(a1), tostring(a2), tostring(a3), tostring(self and self.v_fs_connect_lost), tostring(has_ex)))
+        end
+        return orig_c2gs(self, method, ...)
+      end
+    end
+  end
+  if BehaviorMgr and not _G._bb_led_bm then
+    _G._bb_led_bm = true
+    if BehaviorMgr.call_scene_logic_event_fun then
+      local orig_cslef = BehaviorMgr.call_scene_logic_event_fun
+      BehaviorMgr.call_scene_logic_event_fun = function(self, ev, ...)
+        local es = tostring(ev)
+        if string.find(es, 'story') or string.find(es, 'TIMELINE') or string.find(es, 'FIGHT') or string.find(es, 'VIDEO') then
+          log_le('BehaviorMgr.call_scene_logic_event_fun ev=' .. es .. ' arg1=' .. tostring((...)))
+        end
+        return orig_cslef(self, ev, ...)
+      end
+    end
+  end
+  if (modname == 'gamelogic.tower_mgr.tower_mgr' or TowerMgr) and not _G._bb_led_tm then
+    local tm = (type(m) == 'table' and m) or TowerMgr
+    if type(tm) == 'table' and tm.on_chapter_node_save then
+      _G._bb_led_tm = true
+      local orig_ocns = tm.on_chapter_node_save
+      tm.on_chapter_node_save = function(self, data, ...)
+        log_le('TowerMgr.on_chapter_node_save node=' .. tostring(type(data) == 'table' and data.node_id or 'nil'))
+        return orig_ocns(self, data, ...)
+      end
+      if tm.req_chapter_node_save then
+        local orig_rcns = tm.req_chapter_node_save
+        tm.req_chapter_node_save = function(self, node_id, cb, ...)
+          log_le('TowerMgr.req_chapter_node_save node=' .. tostring(node_id))
+          return orig_rcns(self, node_id, cb, ...)
+        end
+      end
+      if tm.tower_settle then
+        local orig_ts = tm.tower_settle
+        tm.tower_settle = function(self, ...)
+          log_le('TowerMgr.tower_settle')
+          return orig_ts(self, ...)
+        end
+      end
+      if tm.update_tower_progress then
+        local orig_utp = tm.update_tower_progress
+        tm.update_tower_progress = function(self, data, ...)
+          log_le('TowerMgr.update_tower_progress')
+          return orig_utp(self, data, ...)
+        end
+      end
+      if tm.change_to_next_node_id then
+        local orig_ctn = tm.change_to_next_node_id
+        tm.change_to_next_node_id = function(self, result_list, node_cfg, ...)
+          local r = orig_ctn(self, result_list, node_cfg, ...)
+          local nid = type(node_cfg) == 'table' and node_cfg.Id or nil
+          local first_save = nid and ChapterMgr and ChapterMgr.check_node_is_first_save_suc and ChapterMgr:check_node_is_first_save_suc(nid)
+          log_le(string.format('TowerMgr.change_to_next_node_id node=%s firstSave=%s', tostring(nid), tostring(first_save)))
+          if nid and not first_save then
+            _G._bb_pending_settle = { result_list = result_list, node_cfg = node_cfg }
+            if not _G._bb_flush_pending_settle() then
+              log_le('Deferred replay settlement until cutscene/timeline ends node=' .. tostring(nid))
+            end
+          end
+          return r
+        end
+      end
+    end
+  end
+  local sl_mod = (modname == 'manager.scene.scene_logic' and m) or (package and package.loaded and package.loaded['manager.scene.scene_logic'])
+  if type(sl_mod) == 'table' and sl_mod.fight_end and not sl_mod._bb_led_sl then
+    sl_mod._bb_led_sl = true
+    local orig_fe = sl_mod.fight_end
+    sl_mod.fight_end = function(self, is_win, ...)
+      _G._bb_pending_fight_end = nil
+      local sid = StoryMgr and StoryMgr.get_cur_play_story_id and StoryMgr:get_cur_play_story_id()
+      local is_ss = sid and StoryMgr and StoryMgr.check_story_is_settle_story and StoryMgr:check_story_is_settle_story(sid)
+      log_le(string.format('SceneLogic.fight_end is_win=%s cur_story=%s is_settle_story=%s', tostring(is_win), tostring(sid), tostring(is_ss)))
+      return orig_fe(self, is_win, ...)
+    end
+    if sl_mod._on_story_end then
+      local orig_ose = sl_mod._on_story_end
+      sl_mod._on_story_end = function(self, msg, ...)
+        log_le('SceneLogic._on_story_end hasDelay=' .. tostring(self and self.v_delay_fight_end_data ~= nil))
+        return orig_ose(self, msg, ...)
+      end
+    end
+  end
+  local slr_mod = (modname == 'manager.scene.scene_logic_runner' and m) or (package and package.loaded and package.loaded['manager.scene.scene_logic_runner'])
+  if type(slr_mod) == 'table' and slr_mod.on_func_npc_interact_end and not slr_mod._bb_led_slr_npc then
+    slr_mod._bb_led_slr_npc = true
+    local orig_ofnie = slr_mod.on_func_npc_interact_end
+    slr_mod.on_func_npc_interact_end = function(self, npc_id, ...)
+      local is_story_npc = false
+      local rid = nil
+      pcall(function()
+        local sl = SceneMgr and SceneMgr.get_scene_logic and SceneMgr:get_scene_logic()
+        local rm = (sl and sl.v_room) or (TowerMgr and TowerMgr.get_cur_room and TowerMgr:get_cur_room())
+        rid = rm and rm.v_room_id
+        local cfg = self and self.GetEventCfg and self:GetEventCfg(6)
+        if type(cfg) == 'table' then
+          for _, ev in ipairs(cfg) do
+            if type(ev) == 'table' and (not ev.ConditionVariable or ev.ConditionVariable == '') and type(ev.ConditionActions) == 'table' then
+              for _, ca in ipairs(ev.ConditionActions) do
+                if type(ca) == 'table' and ca.NPCId == npc_id and (not ca.ConditionVariable or ca.ConditionVariable == '') and (not ca.FinishMarkVariable or ca.FinishMarkVariable == '') and type(ca.Actions) == 'table' then
+                  for _, act in ipairs(ca.Actions) do
+                    if type(act) == 'table' and act.Type == 10 then
+                      is_story_npc = true
+                      break
+                    end
+                  end
+                end
+                if is_story_npc then break end
+              end
+            end
+            if is_story_npc then break end
+          end
+        end
+      end)
+      if is_story_npc and rid ~= nil then
+        if _G._bb_fired_story_npcs_rid ~= rid then
+          _G._bb_fired_story_npcs_rid = rid
+          _G._bb_fired_story_npcs = {}
+        end
+        if _G._bb_fired_story_npcs[npc_id] then
+          log_le(string.format('Suppressed repeat story-NPC interact npc=%s room=%s', tostring(npc_id), tostring(rid)))
+          return
+        end
+        _G._bb_fired_story_npcs[npc_id] = true
+        local ret = orig_ofnie(self, npc_id, ...)
+        pcall(function()
+          if self and self.remove_functional_npc then
+            self:remove_functional_npc(npc_id)
+            log_le(string.format('Removed one-shot story NPC npc=%s room=%s', tostring(npc_id), tostring(rid)))
+          end
+        end)
+        return ret
+      end
+      return orig_ofnie(self, npc_id, ...)
+    end
+  end
+  local rm_mod = (modname == 'gamelogic.tower_mgr.room' and m) or (package and package.loaded and package.loaded['gamelogic.tower_mgr.room'])
+  if type(rm_mod) == 'table' and rm_mod.on_fight_end and not rm_mod._bb_led_rm then
+    rm_mod._bb_led_rm = true
+    local orig_rofe = rm_mod.on_fight_end
+    rm_mod.on_fight_end = function(self, is_win, ...)
+      _G._bb_pending_fight_end = nil
+      local rid = self and self.v_room_id
+      local ft = TowerMgr and TowerMgr.get_fight_type and TowerMgr:get_fight_type()
+      local nid = TowerMgr and TowerMgr.get_cur_node_id and TowerMgr:get_cur_node_id()
+      local is_end = self and self.v_tower and self.v_tower.is_end_room and self.v_tower:is_end_room()
+      local ncfg = nid and ShareRes and ShareRes.get_chapter_node_cfg and ShareRes.get_chapter_node_cfg(nid)
+      local lrid = type(ncfg) == 'table' and ncfg.LastRoomId or 'nil'
+      local frid = type(ncfg) == 'table' and ncfg.FirstRoomId or 'nil'
+      local rcfg = self and self.v_tower and self.v_tower.get_room_cfg and self.v_tower:get_room_cfg()
+      local edir = type(rcfg) == 'table' and rcfg.EndDir or 'nil'
+      local rnum = self and self.v_tower and self.v_tower.v_room_num or 'nil'
+      local pass_all = self and self.v_tower and self.v_tower.check_pass_all_room and self.v_tower:check_pass_all_room()
+      log_le(string.format('Room.on_fight_end is_win=%s room=%s rnum=%s fightType=%s node=%s first=%s last=%s endDir=%s isEnd=%s passAll=%s',
+        tostring(is_win), tostring(rid), tostring(rnum), tostring(ft), tostring(nid), tostring(frid), tostring(lrid), tostring(edir), tostring(is_end), tostring(pass_all)))
+      local ret = orig_rofe(self, is_win, ...)
+      if is_win and not is_end and ft == 10 and rid ~= nil and rid == lrid and self.check_auto_tp_next_floor then
+        log_le(string.format('Room.on_fight_end forcing check_auto_tp_next_floor for LONG_CHAPTER LastRoomId=%s node=%s', tostring(rid), tostring(nid)))
+        local ok_tp, err_tp = pcall(function() self:check_auto_tp_next_floor() end)
+        if not ok_tp then
+          log_le('Room.on_fight_end check_auto_tp_next_floor ERR: ' .. tostring(err_tp))
+        end
+      end
+      return ret
+    end
+    if rm_mod.check_auto_tp_next_floor then
+      local orig_cat = rm_mod.check_auto_tp_next_floor
+      rm_mod.check_auto_tp_next_floor = function(self, ...)
+        local ft = TowerMgr and TowerMgr.get_fight_type and TowerMgr:get_fight_type()
+        local nid = TowerMgr and TowerMgr.get_cur_node_id and TowerMgr:get_cur_node_id()
+        local cfg = nid and ShareRes and ShareRes.get_chapter_node_cfg and ShareRes.get_chapter_node_cfg(nid)
+        local last_id = type(cfg) == 'table' and cfg.LastRoomId or 'nil'
+        local first_save = nid and ChapterMgr and ChapterMgr.check_node_is_first_save_suc and ChapterMgr:check_node_is_first_save_suc(nid)
+        log_le(string.format('Room.check_auto_tp_next_floor room=%s node=%s lastRoom=%s firstSave=%s',
+          tostring(self and self.v_room_id), tostring(nid), tostring(last_id), tostring(first_save)))
+        local ok_cat, res_cat = pcall(orig_cat, self, ...)
+        if not ok_cat then
+          log_le('Room.check_auto_tp_next_floor ERR: ' .. tostring(res_cat))
+        end
+        if ft == 10 and self and self.v_room_id ~= nil and self.v_room_id == last_id and not first_save and type(cfg) == 'table' and not _G._bb_pending_settle then
+          _G._bb_pending_settle = { result_list = nil, node_cfg = cfg }
+          if not _G._bb_flush_pending_settle() then
+            log_le('Queued replay settlement from check_auto_tp_next_floor node=' .. tostring(nid))
+          end
+        end
+        if ok_cat then return res_cat end
+      end
+    end
+  end
+  local sr_mod = (modname == 'manager.scene.scene_rpc' and m) or (package and package.loaded and package.loaded['manager.scene.scene_rpc'])
+  if type(sr_mod) == 'table' and not sr_mod._bb_led_sr then
+    sr_mod._bb_led_sr = true
+    if sr_mod.play_fight_end_anim_state then
+      local orig_pfea = sr_mod.play_fight_end_anim_state
+      sr_mod.play_fight_end_anim_state = function(self, is_skip, ...)
+        log_le('SceneRpc.play_fight_end_anim_state is_skip=' .. tostring(is_skip))
+        return orig_pfea(self, is_skip, ...)
+      end
+    end
+    if sr_mod.tower_settle then
+      local orig_sts = sr_mod.tower_settle
+      sr_mod.tower_settle = function(self, ...)
+        log_le('SceneRpc.tower_settle')
+        return orig_sts(self, ...)
+      end
+    end
+  end
+  local ncb_mod = (modname == 'network.network_notify_cb' and m) or (package and package.loaded and package.loaded['network.network_notify_cb'])
+  if type(ncb_mod) == 'table' and not ncb_mod._bb_led_ncb then
+    ncb_mod._bb_led_ncb = true
+    for _, k in ipairs({'gs2c_fight_end', 'gs2c_chapter_node_save', 'on_chapter_node_save', 'gs2c_tower_progress'}) do
+      if type(ncb_mod[k]) == 'function' then
+        local orig_cb = ncb_mod[k]
+        ncb_mod[k] = function(...)
+          if k == 'gs2c_fight_end' then _G._bb_pending_fight_end = nil end
+          log_le('NotifyCb.' .. k)
+          return orig_cb(...)
+        end
+      end
+    end
+  end
+  local net_mod = (modname == 'network.network' and m) or (package and package.loaded and package.loaded['network.network']) or Network
+  if type(net_mod) == 'table' and net_mod.v_notify_pool and not net_mod._bb_led_np then
+    net_mod._bb_led_np = true
+    for _, k in ipairs({'gs2c_fight_end', 'gs2c_chapter_node_save', 'gs2c_tower_progress'}) do
+      local orig_fn = net_mod.v_notify_pool[k]
+      if type(orig_fn) == 'function' then
+        net_mod.v_notify_pool[k] = function(data, ...)
+          if k == 'gs2c_fight_end' then _G._bb_pending_fight_end = nil end
+          local extra = ''
+          if type(data) == 'table' then
+            extra = string.format(' is_win=%s node=%s', tostring(data.is_win), tostring(data.node_id))
+          end
+          log_le('NotifyPool.' .. k .. extra)
+          return orig_fn(data, ...)
+        end
+      end
+    end
+  end
+  local tw_mod = (modname == 'gamelogic.tower_mgr.tower' and m) or (package and package.loaded and package.loaded['gamelogic.tower_mgr.tower'])
+  if type(tw_mod) == 'table' and tw_mod.on_pass_room and not tw_mod._bb_led_tw then
+    tw_mod._bb_led_tw = true
+    local orig_opr = tw_mod.on_pass_room
+    tw_mod.on_pass_room = function(self, is_win, ...)
+      local rid = (self and self.get_room_id and self:get_room_id()) or (self and self.v_cur_room and self.v_cur_room.v_room_id)
+      log_le(string.format('Tower.on_pass_room room_id=%s v_room_num=%s is_win=%s',
+        tostring(rid), tostring(self and self.v_room_num), tostring(is_win)))
+      return orig_opr(self, is_win, ...)
+    end
+  end
+  if type(net_mod) == 'table' and net_mod.call and not net_mod._bb_led_net then
+    net_mod._bb_led_net = true
+    local orig_net_call = net_mod.call
+    net_mod.call = function(self, proto_name, body, callback, timeout, need_wait, ...)
+      if proto_name == 'c2gs_slated_settlement' or proto_name == 'c2gs_chapter_quit'
+         or proto_name == 'c2gs_tp_room' or proto_name == 'c2gs_enter_room'
+         or proto_name == 'c2gs_tp_next_room' or proto_name == 'c2gs_tp_next_room_by_map' then
+        log_le(string.format('Network.call(%s) conn=%s fs=%s lockFs=%s',
+          tostring(proto_name), tostring(self and self.v_conn ~= nil), tostring(self and self.v_fs_conn ~= nil), tostring(self and self.v_is_lock_fs)))
+        local orig_cb = callback
+        callback = function(ok, resp, ...)
+          local ec = type(resp) == 'table' and resp.errcode or 'nil'
+          log_le(string.format('Network.resp(%s) ok=%s errcode=%s', tostring(proto_name), tostring(ok), tostring(ec)))
+          if orig_cb then return orig_cb(ok, resp, ...) end
+        end
+      elseif proto_name == 'c2gs_call_scene' and type(body) == 'table' then
+        local ms = tostring(body.method)
+        if ms == 'fight_end' or ms == 'on_story_end' or ms == 'on_timeline_end' or ms == 'on_timeline_start' or ms == 'pass_room' then
+          log_le(string.format('Network.call(c2gs_call_scene) m=%s conn=%s fs=%s lockFs=%s',
+            ms, tostring(self and self.v_conn ~= nil), tostring(self and self.v_fs_conn ~= nil), tostring(self and self.v_is_lock_fs)))
+          local orig_cb = callback
+          callback = function(ok, resp, ...)
+            local ec = type(resp) == 'table' and resp.errcode or 'nil'
+            local msg_s = type(resp) == 'table' and (resp.msg or resp.result or '') or tostring(resp)
+            log_le(string.format('Network.resp(c2gs_call_scene) m=%s ok=%s errcode=%s msg=%s',
+              ms, tostring(ok), tostring(ec), tostring(msg_s)))
+            if orig_cb then return orig_cb(ok, resp, ...) end
+          end
+        end
+      end
+      return orig_net_call(self, proto_name, body, callback, timeout, need_wait, ...)
+    end
+  end
+end
+
+_bb_guard_graphic_guide(package and package.loaded and package.loaded['uimodule.graphic_guide.graphic_guide_main'])
+_bb_guard_battle_setting(package and package.loaded and package.loaded['uimodule.battle_setting.battle_setting_main'])
+_bb_guard_fight_ui(package and package.loaded and package.loaded['uimodule.fight.fight'])
+_bb_guard_input_mgr(package and package.loaded and package.loaded['manager.input.input_mgr'])
+_bb_guard_battle_setting_mgr(package and package.loaded and package.loaded['gamelogic.battle_setting.battle_setting_mgr'])
+_bb_guard_login_ui(package and package.loaded and package.loaded['uimodule.login.login'])
+_bb_guard_level_end_diag(nil, nil)
+if not _G._bb_req_guarded and _G.require then
+  _G._bb_req_guarded = true
+  local orig_req = _G.require
+  _G.require = function(modname)
+    local res = orig_req(modname)
+    if modname == 'uimodule.graphic_guide.graphic_guide_main' then
+      _bb_guard_graphic_guide(res)
+    elseif modname == 'uimodule.battle_setting.battle_setting_main' then
+      _bb_guard_battle_setting(res)
+    elseif modname == 'uimodule.fight.fight' then
+      _bb_guard_fight_ui(res)
+    elseif modname == 'manager.input.input_mgr' then
+      _bb_guard_input_mgr(res)
+    elseif modname == 'gamelogic.battle_setting.battle_setting_mgr' then
+      _bb_guard_battle_setting_mgr(res)
+    elseif modname == 'uimodule.login.login' then
+      _bb_guard_login_ui(res)
+    end
+    _bb_guard_level_end_diag(modname, res)
+    return res
+  end
+end
+_G._bb_host_injected = true
+return doneGuide
+";
+            var waitFast = new WaitForSecondsRealtime(0.25f);
+            var waitSlow = new WaitForSecondsRealtime(1.0f);
+            object injectedEnv = null;
+            bool diagStarted = false;
+            while (true)
+            {
+                yield return (injectedEnv != null ? waitSlow : waitFast);
+                try
+                {
+                    var lsType = Type.GetType("Game.LuaService, Assembly-CSharp");
+                    if (lsType == null) continue;
+                    var instProp = lsType.GetProperty("Instance", BindingFlags.Public | BindingFlags.Static);
+                    var inst = instProp?.GetValue(null);
+                    if (inst == null) { injectedEnv = null; _luaEnv = null; continue; }
+                    var luaProp = lsType.GetProperty("Lua", BindingFlags.Public | BindingFlags.Instance);
+                    var luaEnv = luaProp?.GetValue(inst);
+                    if (luaEnv == null) { injectedEnv = null; _luaEnv = null; continue; }
+                    MethodInfo doStr = null;
+                    foreach (var m in luaEnv.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                    {
+                        if (m.Name == "DoString" && m.GetParameters().Length == 3 && m.GetParameters()[0].ParameterType == typeof(string))
+                        {
+                            doStr = m;
+                            break;
+                        }
+                    }
+                    if (doStr == null) continue;
+                    bool needsInject = !ReferenceEquals(luaEnv, injectedEnv);
+                    if (!needsInject)
+                    {
+                        try
+                        {
+                            var chk = doStr.Invoke(luaEnv, new object[] { "return _G._bb_host_injected == true", "BBHostChk", null }) as object[];
+                            if (chk == null || chk.Length == 0 || !(chk[0] is bool cb) || !cb) needsInject = true;
+                        }
+                        catch { needsInject = true; }
+                    }
+                    if (!needsInject) continue;
+                    _luaEnv = luaEnv;
+                    _doStr = doStr;
+                    var ret = doStr.Invoke(luaEnv, new object[] { luaGuard, "BBHostGuideGuard", null }) as object[];
+                    if (ret != null && ret.Length > 0 && ret[0] is bool b && b)
+                    {
+                        bool isReinject = (injectedEnv != null);
+                        injectedEnv = luaEnv;
+                        Debug.Log(isReinject
+                            ? "[BBHost] Re-injected Lua hooks into new LuaEnv after soft-restart/reconnect."
+                            : "[BBHost] Guarded GuideMgr.recove_guide against nil guide_step.");
+                        if (!diagStarted)
+                        {
+                            diagStarted = true;
+                            StartCoroutine(DiagLoadSceneRoutine());
+                        }
+                    }
+                }
+                catch { injectedEnv = null; }
+            }
+        }
+
+        private System.Collections.IEnumerator DiagLoadSceneRoutine()
+        {
+            const string luaDiag = @"
+if Global and Global.gamemode and Global.gamemode:gmode_is_loadscene() then
+  local gm = Global.gamemode.v_cur_mode
+  local sl = SceneLoader
+  local abm = AssetBundleMgr
+  return string.format('task=%s prog=%s/%s preload=%s sl_loading=%s stage=%s deps=%s/%s ab_loading=%s asset_loading=%s',
+    tostring(gm and gm.v_cur_task_idx),
+    tostring(gm and gm.v_cur_progress),
+    tostring(gm and gm.v_sum_progress),
+    tostring(gm and gm.v_need_preload_res),
+    tostring(sl and sl.v_scene_loading),
+    tostring(sl and sl.v_scene_loading_stage),
+    tostring(sl and sl.v_loaded_scene_dep_count),
+    tostring(sl and sl.v_scene_deps_count),
+    tostring(abm and abm.v_loading_bundle_count),
+    tostring(abm and abm.v_loading_asset_count))
+end
+return ''
+";
+            var wait = new WaitForSecondsRealtime(2.0f);
+            string last = "";
+            while (true)
+            {
+                yield return wait;
+                try
+                {
+                    if (_luaEnv == null || _doStr == null) continue;
+                    var ret = _doStr.Invoke(_luaEnv, new object[] { luaDiag, "BBHostLoadDiag", null }) as object[];
+                    if (ret != null && ret.Length > 0 && ret[0] is string s && !string.IsNullOrEmpty(s))
+                    {
+                        if (s != last)
+                        {
+                            last = s;
+                            Debug.Log("[BBHost-LoadSceneDiag] " + s);
+                        }
+                    }
+                    else
+                    {
+                        last = "";
+                    }
+                }
+                catch { }
+            }
+        }
+
+        private object _luaEnv = null;
+        private MethodInfo _doStr = null;
+        private bool _actionCamLocked = false;
+        private bool _freeViewPanning = false;
+        private bool _mb1AttackHeld = false;
+        private bool _hasFocus = true;
+        private int _skipDeltaFrames = 0;
+        private int _pendingRelockFrames = 0;
+        private int _postLockEnforceFrames = 0;
+        private int _autoRelockHoldFrames = 0;
+        private bool _pendingTransitionDiag = false;
+        private float _transitionDiagTimer = 0f;
+        private float _transitionDiagAccum = 0f;
+        private bool _wasCutsceneBlocked = false;
+        private string _lastCutsceneBlockReason = "";
+        private float _postCutsceneCheckTimer = 0f;
+        private float _fightEndPollTimer = 0.25f;
+        private static float _sensX = 1.0f;
+        private static float _sensY = 1.0f;
+        private static float _zoomPinch = 5.2f;
+        private static bool _prefsLoaded = false;
+
+        public static void Set3DSensitivity(float x, float y)
+        {
+            _sensX = Mathf.Clamp(x, 0.1f, 3.0f);
+            _sensY = Mathf.Clamp(y, 0.1f, 3.0f);
+        }
+
+        private void LogCutsceneExitDiag(string prevReason)
+        {
+            string luaDiag = "";
+            try
+            {
+                var r = _doStr.Invoke(_luaEnv, new object[] { "return _G._bb_cutscene_exit_diag and _G._bb_cutscene_exit_diag() or ''", "BBCutsceneDiag", null }) as object[];
+                if (r != null && r.Length > 0 && r[0] is string s) luaDiag = s;
+            }
+            catch { }
+            var sb = new System.Text.StringBuilder();
+            foreach (var cam in Camera.allCameras)
+            {
+                if (cam == null) continue;
+                string rt = cam.targetTexture != null ? cam.targetTexture.name : "null";
+                sb.AppendFormat("{0}(en={1},d={2:F1},mask=0x{3:X},rt={4}) ", cam.name, cam.enabled, cam.depth, cam.cullingMask, rt);
+            }
+            Debug.Log($"[BBHost-CutsceneDiag] Returned to fight from '{prevReason}': {luaDiag} | Cams=[{sb.ToString().TrimEnd()}]");
+        }
+        private int _displayEnforceCounter = 0;
+        private int _pendingStyleFrames = 0;
+        private string _lastBlockReason = "";
+        private bool _loggedCursorOverride = false;
+
+        private void ApplyBorderlessWin32Style(IntPtr hwnd, int natW, int natH)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            long style = GetWindowLongPtr(hwnd, GWL_STYLE).ToInt64();
+            style = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER | WS_DLGFRAME)) | WS_POPUP | WS_VISIBLE;
+            SetWindowLongPtr(hwnd, GWL_STYLE, new IntPtr(style));
+            long exStyle = GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64();
+            exStyle &= ~(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME);
+            SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(exStyle));
+            SetWindowPos(hwnd, IntPtr.Zero, 0, 0, natW, natH + 1, SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        }
+
+        public void ApplyDisplayModeFromPrefs()
+        {
+            int mode = PlayerPrefs.GetInt("BB_DisplayMode", 0); // 0=Borderless (default), 1=Windowed
+            int natW = Display.main.systemWidth;
+            int natH = Display.main.systemHeight;
+            IntPtr hwnd = GetGameHwnd();
+            if (mode == 1)
+            {
+                _pendingStyleFrames = 0;
+                int w = Mathf.Clamp(PlayerPrefs.GetInt("BB_WinResW", 1600), 640, natW);
+                int h = Mathf.Clamp(PlayerPrefs.GetInt("BB_WinResH", 900), 480, natH);
+                Screen.SetResolution(w, h, FullScreenMode.Windowed);
+                if (hwnd != IntPtr.Zero)
+                {
+                    long style = GetWindowLongPtr(hwnd, GWL_STYLE).ToInt64();
+                    style = (style & ~WS_POPUP) | WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+                    SetWindowLongPtr(hwnd, GWL_STYLE, new IntPtr(style));
+                    int x = Mathf.Max(0, (natW - w) / 2);
+                    int y = Mathf.Max(0, (natH - h) / 2);
+                    SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+                SyncCursorModeForDisplay();
+                Debug.Log($"[BBHost-Display] Mode -> Windowed ({w}x{h})");
+            }
+            else
+            {
+                Screen.SetResolution(natW, natH, FullScreenMode.Windowed);
+                ApplyBorderlessWin32Style(hwnd, natW, natH);
+                _pendingStyleFrames = 2;
+                SyncCursorModeForDisplay();
+                Debug.Log($"[BBHost-Display] Mode -> Borderless ({natW}x{natH}, ForceSoftware cursor)");
+            }
+        }
+
+        private void OnApplicationFocus(bool hasFocus)
+        {
+            _hasFocus = hasFocus;
+            if (!hasFocus)
+            {
+                ReleaseMb1AttackIfHeld();
+                if (_actionCamLocked)
+                {
+                    _actionCamLocked = false;
+                    Cursor.visible = true;
+                    Cursor.lockState = CursorLockMode.None;
+                    Input.simulateMouseWithTouches = true;
+                    SyncCursorModeForDisplay();
+                    Debug.Log("[BBHost-3DView] Unlocked cursor (OnApplicationFocus false / Overlay)");
+                }
+            }
+            else
+            {
+                SyncCursorModeForDisplay();
+            }
+        }
+
+        private void ReleaseMb1AttackIfHeld()
+        {
+            if (_mb1AttackHeld)
+            {
+                _mb1AttackHeld = false;
+                try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_basic_attack_up then _G._bb_basic_attack_up() end", "BBMB1UpSafe", null }); } catch { }
+            }
+        }
+
+        private void EnforceDisplayModeIfReverted()
+        {
+            int mode = PlayerPrefs.GetInt("BB_DisplayMode", 0);
+            int natW = Display.main.systemWidth;
+            int natH = Display.main.systemHeight;
+            if (_pendingStyleFrames > 0)
+            {
+                _pendingStyleFrames--;
+                if (mode == 0)
+                {
+                    ApplyBorderlessWin32Style(GetGameHwnd(), natW, natH);
+                }
+            }
+            if (++_displayEnforceCounter < 30) return;
+            _displayEnforceCounter = 0;
+            if (mode == 1)
+            {
+                int w = Mathf.Clamp(PlayerPrefs.GetInt("BB_WinResW", 1600), 640, natW);
+                int h = Mathf.Clamp(PlayerPrefs.GetInt("BB_WinResH", 900), 480, natH);
+                if (Screen.fullScreenMode != FullScreenMode.Windowed || Screen.width != w || Screen.height != h)
+                {
+                    Debug.Log($"[BBHost-Display] External override detected (mode={Screen.fullScreenMode}, {Screen.width}x{Screen.height}) -> re-applying Windowed ({w}x{h})");
+                    ApplyDisplayModeFromPrefs();
+                }
+            }
+            else
+            {
+                IntPtr hwnd = GetGameHwnd();
+                bool sizeMismatch = (Screen.width != natW || (Screen.height != natH && Screen.height != natH + 1));
+                bool styleMismatch = false;
+                if (hwnd != IntPtr.Zero)
+                {
+                    long style = GetWindowLongPtr(hwnd, GWL_STYLE).ToInt64();
+                    styleMismatch = (style & (WS_CAPTION | WS_THICKFRAME)) != 0;
+                }
+                if (sizeMismatch || styleMismatch)
+                {
+                    Debug.Log($"[BBHost-Display] Re-applying Borderless Win32 style ({Screen.width}x{Screen.height} -> {natW}x{natH + 1})");
+                    ApplyBorderlessWin32Style(hwnd, natW, natH);
+                }
+            }
+        }
+
+        private void Update()
+        {
+            if (_debugEnabled)
+            {
+                _fpsAccum += Time.unscaledDeltaTime;
+                _fpsFrames++;
+                if (_fpsAccum >= 0.5f)
+                {
+                    _fpsValue = _fpsFrames / _fpsAccum;
+                    _frameMsValue = (_fpsAccum * 1000f) / _fpsFrames;
+                    _fpsAccum = 0f;
+                    _fpsFrames = 0;
+                }
+                if (Input.GetKeyDown(KeyCode.F3))
+                {
+                    _debugOverlayVisible = !_debugOverlayVisible;
+                }
+            }
+            EnforceDisplayModeIfReverted();
+            if (_luaEnv == null || _doStr == null) return;
+            if (!_prefsLoaded)
+            {
+                _prefsLoaded = true;
+                _sensX = Mathf.Clamp(PlayerPrefs.GetFloat("BB_3DSensX", 1.0f), 0.1f, 3.0f);
+                _sensY = Mathf.Clamp(PlayerPrefs.GetFloat("BB_3DSensY", 1.0f), 0.1f, 3.0f);
+                _zoomPinch = Mathf.Clamp(PlayerPrefs.GetFloat("BB_3DZoom", 5.2f), 1.5f, 12.0f);
+            }
+            _fightEndPollTimer -= Time.unscaledDeltaTime;
+            if (_fightEndPollTimer <= 0f)
+            {
+                _fightEndPollTimer = 0.25f;
+                try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_check_pending_fight_end then _G._bb_check_pending_fight_end() end", "BBFightEndWatchdog", null }); } catch { }
+            }
+            bool actionCam = PlayerPrefs.GetInt("BB_3DView", 0) == 1;
+            if (!actionCam)
+            {
+                ReleaseMb1AttackIfHeld();
+                if (_actionCamLocked)
+                {
+                    _actionCamLocked = false;
+                    try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_pan_camera_end then _G._bb_pan_camera_end() end", "BBActionCamEnd", null }); } catch { }
+                    Debug.Log("[BBHost-3DView] Unlocked cursor (mode switched)");
+                }
+                _lastBlockReason = "";
+                if (!Input.simulateMouseWithTouches) Input.simulateMouseWithTouches = true;
+
+                // Free View drag-to-pan (RMB anywhere, or LMB when not over UI)
+                bool rmb = Input.GetMouseButton(1);
+                bool lmbFree = Input.GetMouseButton(0) && (EventSystem.current == null || !EventSystem.current.IsPointerOverGameObject());
+                bool wantDrag = (rmb || lmbFree) && Application.isFocused;
+                if (wantDrag)
+                {
+                    bool freeView = false;
+                    try
+                    {
+                        var ret = _doStr.Invoke(_luaEnv, new object[] { "return _G._bb_is_free_view_gameplay and _G._bb_is_free_view_gameplay() or false", "BBFreeViewCheck", null }) as object[];
+                        freeView = ret != null && ret.Length > 0 && ret[0] is bool b && b;
+                    }
+                    catch { }
+
+                    if (freeView)
+                    {
+                        if (!_freeViewPanning)
+                        {
+                            _freeViewPanning = true;
+                        }
+                        float dx = Input.GetAxis("Mouse X") * 18.0f * _sensX;
+                        float dy = Input.GetAxis("Mouse Y") * 18.0f * _sensY;
+                        if (Mathf.Abs(dx) > 0.001f || Mathf.Abs(dy) > 0.001f)
+                        {
+                            try
+                            {
+                                string cmd = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                    "if _G._bb_pan_free_view then _G._bb_pan_free_view({0:F4}, {1:F4}) end", dx, dy);
+                                _doStr.Invoke(_luaEnv, new object[] { cmd, "BBFreeViewPan", null });
+                            }
+                            catch { }
+                        }
+                    }
+                    else if (_freeViewPanning)
+                    {
+                        _freeViewPanning = false;
+                        try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_pan_camera_end then _G._bb_pan_camera_end() end", "BBFreeViewEnd", null }); } catch { }
+                    }
+                }
+                else if (_freeViewPanning)
+                {
+                    _freeViewPanning = false;
+                    try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_pan_camera_end then _G._bb_pan_camera_end() end", "BBFreeViewEnd", null }); } catch { }
+                }
+                return;
+            }
+
+            if (_freeViewPanning)
+            {
+                _freeViewPanning = false;
+                try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_pan_camera_end then _G._bb_pan_camera_end() end", "BBFreeViewEnd", null }); } catch { }
+            }
+
+            bool altHeld = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
+            string blockReason = "";
+            if (_autoRelockHoldFrames > 0)
+            {
+                _autoRelockHoldFrames--;
+                blockReason = "auto_relock";
+            }
+            else if (altHeld) blockReason = "alt_held";
+            else if (!Application.isFocused || !_hasFocus) blockReason = "unfocused";
+            else
+            {
+                try
+                {
+                    var ret = _doStr.Invoke(_luaEnv, new object[] { "return _G._bb_get_gameplay_block_reason and _G._bb_get_gameplay_block_reason() or 'no_func'", "BBActionCamCheck", null }) as object[];
+                    blockReason = (ret != null && ret.Length > 0 && ret[0] is string s) ? s : "no_ret";
+                }
+                catch { blockReason = "eval_err"; }
+            }
+
+            bool inGameplay = string.IsNullOrEmpty(blockReason);
+            if (!inGameplay)
+            {
+                if (blockReason == "story" || blockReason == "ui=ui_timeline" || blockReason == "ui=story" ||
+                    blockReason == "overlay=story" || blockReason == "overlay=ui_timeline" || blockReason == "overlay=ui_blackfade")
+                {
+                    _wasCutsceneBlocked = true;
+                    _lastCutsceneBlockReason = blockReason;
+                    _postCutsceneCheckTimer = 0f;
+                }
+            }
+            if (!inGameplay && blockReason != _lastBlockReason)
+            {
+                _lastBlockReason = blockReason;
+                if (blockReason != "not_in_game" && blockReason != "main_scene" && blockReason != "auto_relock")
+                {
+                    Debug.Log("[BBHost-3DView] Gameplay cursor lock blocked: " + blockReason);
+                }
+            }
+            else if (inGameplay)
+            {
+                _lastBlockReason = "";
+                if (_wasCutsceneBlocked)
+                {
+                    _wasCutsceneBlocked = false;
+                    _postCutsceneCheckTimer = 1.5f;
+                    LogCutsceneExitDiag(_lastCutsceneBlockReason);
+                }
+                if (_postCutsceneCheckTimer > 0f)
+                {
+                    _postCutsceneCheckTimer -= Time.unscaledDeltaTime;
+                    if (_postCutsceneCheckTimer <= 0f)
+                    {
+                        try
+                        {
+                            var fr = _doStr.Invoke(_luaEnv, new object[] { "return _G._bb_check_post_cutscene_stuck and _G._bb_check_post_cutscene_stuck() or ''", "BBCutsceneUnstick", null }) as object[];
+                            if (fr != null && fr.Length > 0 && fr[0] is string fx && !string.IsNullOrEmpty(fx))
+                            {
+                                Debug.Log("[BBHost-CutsceneDiag] Unstuck post-cutscene state: " + fx);
+                                LogCutsceneExitDiag("post_unstick");
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            if (inGameplay)
+            {
+                if (!_actionCamLocked)
+                {
+                    _actionCamLocked = true;
+                    _skipDeltaFrames = 2;
+                    _pendingRelockFrames = 2; // multi-frame None -> Locked cycle so OS/Unity cursor lock resets cleanly
+                    _postLockEnforceFrames = 12; // re-enforce SHOULDER + v_allow_rotation across delayed post-story coroutines
+                    if (_pendingTransitionDiag)
+                    {
+                        _pendingTransitionDiag = false;
+                        _transitionDiagTimer = 5.0f;
+                        _transitionDiagAccum = 0.9f;
+                    }
+                    Cursor.visible = true;
+                    Cursor.lockState = CursorLockMode.None;
+                    Input.simulateMouseWithTouches = false;
+                    try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_pan_camera then _G._bb_pan_camera(0, 0, true) end", "BB3DViewEngage", null }); } catch { }
+                    Debug.Log("[BBHost-3DView] Locked cursor for 3D View");
+                }
+                else
+                {
+                    if (_pendingRelockFrames > 0)
+                    {
+                        _pendingRelockFrames--;
+                        if (_pendingRelockFrames > 0)
+                        {
+                            if (Cursor.lockState != CursorLockMode.None) Cursor.lockState = CursorLockMode.None;
+                            if (!Cursor.visible) Cursor.visible = true;
+                        }
+                        else
+                        {
+                            Cursor.visible = false;
+                            Cursor.lockState = CursorLockMode.Locked;
+                            Input.simulateMouseWithTouches = false;
+                        }
+                    }
+                    else if (Cursor.visible || Cursor.lockState != CursorLockMode.Locked)
+                    {
+                        Cursor.visible = false;
+                        Cursor.lockState = CursorLockMode.Locked;
+                        if (Input.simulateMouseWithTouches) Input.simulateMouseWithTouches = false;
+                    }
+                    if (_postLockEnforceFrames > 0)
+                    {
+                        _postLockEnforceFrames--;
+                        try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_pan_camera then _G._bb_pan_camera(0, 0, false) end", "BB3DViewEnforce", null }); } catch { }
+                    }
+                    else if (_pendingRelockFrames == 0)
+                    {
+                        try
+                        {
+                            var trRet = _doStr.Invoke(_luaEnv, new object[] { "return _G._bb_check_camera_transition and _G._bb_check_camera_transition() or false", "BB3DViewTrans", null }) as object[];
+                            if (trRet != null && trRet.Length > 0 && trRet[0] is bool tr && tr)
+                            {
+                                _autoRelockHoldFrames = 6;
+                                _pendingTransitionDiag = true;
+                                ReleaseMb1AttackIfHeld();
+                                _actionCamLocked = false;
+                                Cursor.visible = true;
+                                Cursor.lockState = CursorLockMode.None;
+                                SyncCursorModeForDisplay();
+                                Input.simulateMouseWithTouches = true;
+                                try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_pan_camera_end then _G._bb_pan_camera_end() end", "BB3DViewTransEnd", null }); } catch { }
+                                Debug.Log("[BBHost-3DView] Unlocked cursor (auto-transition)");
+                                return;
+                            }
+                        }
+                        catch { }
+                    }
+                    if (_transitionDiagTimer > 0f)
+                    {
+                        _transitionDiagTimer -= Time.unscaledDeltaTime;
+                        _transitionDiagAccum += Time.unscaledDeltaTime;
+                        if (_transitionDiagAccum >= 1.0f)
+                        {
+                            _transitionDiagAccum = 0f;
+                            string camDiag = "";
+                            try
+                            {
+                                var dr = _doStr.Invoke(_luaEnv, new object[] { "return _G._bb_cam_diag_str and _G._bb_cam_diag_str() or ''", "BB3DViewDiag", null }) as object[];
+                                if (dr != null && dr.Length > 0 && dr[0] is string ds) camDiag = ds;
+                            }
+                            catch { }
+                            Debug.Log(string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                "[BBHost-3DView-Diag] lock={0} vis={1} mx={2:F3} my={3:F3} {4}",
+                                Cursor.lockState, Cursor.visible, Input.GetAxis("Mouse X"), Input.GetAxis("Mouse Y"), camDiag));
+                        }
+                    }
+                    if (Input.GetMouseButtonDown(0) && Cursor.lockState != CursorLockMode.Locked)
+                    {
+                        Cursor.visible = false;
+                        Cursor.lockState = CursorLockMode.Locked;
+                        Input.simulateMouseWithTouches = false;
+                    }
+                    if (_skipDeltaFrames > 0)
+                    {
+                        _skipDeltaFrames--;
+                    }
+                    else
+                    {
+                        float dx = Input.GetAxis("Mouse X") * 18.0f * _sensX;
+                        float dy = Input.GetAxis("Mouse Y") * 18.0f * _sensY;
+                        if (Mathf.Abs(dx) > 0.001f || Mathf.Abs(dy) > 0.001f)
+                        {
+                            try
+                            {
+                                string cmd = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                    "if _G._bb_pan_camera then _G._bb_pan_camera({0:F4}, {1:F4}) end", dx, dy);
+                                _doStr.Invoke(_luaEnv, new object[] { cmd, "BBActionCamPan", null });
+                            }
+                            catch { }
+                        }
+                    }
+
+                    if (Cursor.lockState == CursorLockMode.Locked)
+                    {
+                        float scroll = Input.mouseScrollDelta.y;
+                        if (Mathf.Abs(scroll) > 0.01f)
+                        {
+                            _zoomPinch = Mathf.Clamp(_zoomPinch - scroll * 0.55f, 1.5f, 12.0f);
+                            PlayerPrefs.SetFloat("BB_3DZoom", _zoomPinch);
+                            try
+                            {
+                                string zcmd = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                    "if _G._bb_set_3d_zoom then _G._bb_set_3d_zoom({0:F4}) end", _zoomPinch);
+                                _doStr.Invoke(_luaEnv, new object[] { zcmd, "BB3DZoom", null });
+                            }
+                            catch { }
+                        }
+                        if (Input.GetMouseButtonDown(0))
+                        {
+                            _mb1AttackHeld = true;
+                            try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_basic_attack_down then _G._bb_basic_attack_down() end", "BBMB1Down", null }); } catch { }
+                        }
+                        if (Input.GetMouseButtonUp(0) && _mb1AttackHeld)
+                        {
+                            _mb1AttackHeld = false;
+                            try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_basic_attack_up then _G._bb_basic_attack_up() end", "BBMB1Up", null }); } catch { }
+                        }
+                    }
+                    else
+                    {
+                        ReleaseMb1AttackIfHeld();
+                    }
+                }
+            }
+            else
+            {
+                ReleaseMb1AttackIfHeld();
+                if (_actionCamLocked)
+                {
+                    _actionCamLocked = false;
+                    Cursor.visible = true;
+                    Cursor.lockState = CursorLockMode.None;
+                    SyncCursorModeForDisplay();
+                    try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_pan_camera_end then _G._bb_pan_camera_end() end", "BBActionCamEnd", null }); } catch { }
+                    Debug.Log("[BBHost-3DView] Unlocked cursor (UI/Alt/Focus)");
+                }
+                if (!Input.simulateMouseWithTouches) Input.simulateMouseWithTouches = true;
+            }
+        }
+
+        private void LateUpdate()
+        {
+            if (_actionCamLocked || (PlayerPrefs.GetInt("BB_3DView", 0) == 1 && string.IsNullOrEmpty(_lastBlockReason))) return;
+            if (!Cursor.visible || Cursor.lockState != CursorLockMode.None)
+            {
+                if (!_loggedCursorOverride)
+                {
+                    _loggedCursorOverride = true;
+                    Debug.LogWarning($"[BBHost-Cursor] Restoring overridden cursor (was visible={Cursor.visible}, lockState={Cursor.lockState})");
+                }
+                Cursor.visible = true;
+                Cursor.lockState = CursorLockMode.None;
+                SyncCursorModeForDisplay();
+            }
+        }
+
+        private void OnGUI()
+        {
+            if (!_debugEnabled || !_debugOverlayVisible) return;
+            if (Event.current == null || Event.current.type != EventType.Repaint) return;
+
+            if (_debugBgTex == null)
+            {
+                _debugBgTex = new Texture2D(1, 1, TextureFormat.RGBA32, false);
+                _debugBgTex.SetPixel(0, 0, new Color(0.05f, 0.06f, 0.09f, 0.78f));
+                _debugBgTex.Apply(false, true);
+            }
+            if (_debugBoxStyle == null)
+            {
+                _debugBoxStyle = new GUIStyle();
+                _debugBoxStyle.normal.background = _debugBgTex;
+                _debugBoxStyle.padding = new RectOffset(10, 10, 8, 8);
+            }
+            if (_debugTextStyle == null)
+            {
+                _debugTextStyle = new GUIStyle(GUI.skin.label);
+                _debugTextStyle.fontSize = 13;
+                _debugTextStyle.normal.textColor = new Color(0.92f, 0.96f, 1.0f, 1.0f);
+                _debugTextStyle.richText = false;
+                _debugTextStyle.wordWrap = false;
+            }
+
+            string modeStr = PlayerPrefs.GetInt("BB_DisplayMode", 0) == 0 ? "Borderless" : "Windowed";
+            bool view3d = PlayerPrefs.GetInt("BB_3DView", 0) == 1;
+            long monoMb = GC.GetTotalMemory(false) / 1048576L;
+            string line1 = $"{_fpsValue:F1} FPS ({_frameMsValue:F1} ms)  |  Mono={monoMb} MB";
+            string line2 = $"{Screen.width}x{Screen.height} {modeStr}  |  vSync={QualitySettings.vSyncCount}  |  {SystemInfo.graphicsDeviceType}";
+            string text = view3d
+                ? $"{line1}\n{line2}\n3D View: Zoom={_zoomPinch:F2}  Sens={_sensX:F1}/{_sensY:F1}  Cursor={Cursor.lockState}"
+                : $"{line1}\n{line2}";
+
+            Vector2 size = _debugTextStyle.CalcSize(new GUIContent(text));
+            Rect boxRect = new Rect(10f, 10f, size.x + 20f, size.y + 14f);
+            Rect labelRect = new Rect(20f, 17f, size.x + 4f, size.y + 4f);
+            GUI.DrawTexture(boxRect, _debugBgTex);
+            GUI.Label(labelRect, text, _debugTextStyle);
+        }
+    }
+}
