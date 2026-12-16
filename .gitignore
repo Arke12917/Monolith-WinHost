@@ -1,0 +1,52 @@
+# Installed Game Output & Runtime State
+Game/
+build/
+_work/
+launcher_config.json
+player.log
+*.log
+CrashDumps/
+
+# User-Supplied Game Files & Proprietary Binaries (Never Commit)
+*.apk
+*.ab
+*.acf
+*.acb
+*.awb
+*.usm
+*.mp4
+cri_ware_unity.dll
+cri_mana_vpx.dll
+tools/Il2CppDumper/
+
+# Game-Derived Managed DLLs (Extracted at Install Time)
+Assembly-CSharp.dll
+Assembly-CSharp-firstpass.dll
+GameUpdate.dll
+CriWare.dll
+DummyDll/
+
+# Unity Project Generated Folders
+src/BBWinHost/Library/
+src/BBWinHost/Temp/
+src/BBWinHost/Logs/
+src/BBWinHost/obj/
+src/BBWinHost/UserSettings/
+
+# .NET / C++ / CMake Build Artifacts
+**/bin/
+**/obj/
+.vs/
+*.user
+*.suo
+*.pdb
+src/xLua/build/build*/
+src/xLua/build/**/Release/
+src/xLua/build/**/Debug/
+src/xLua/build/**/CMakeFiles/
+
+# Python / OS
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
