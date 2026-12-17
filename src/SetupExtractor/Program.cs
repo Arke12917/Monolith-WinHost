@@ -30,7 +30,7 @@ public sealed class SetupForm : Form
 
     public SetupForm()
     {
-        Text = "Black Beacon PC — Standalone Setup";
+        Text = "Black Beacon PC — Installer & Updater";
         ClientSize = new Size(560, 250);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -41,14 +41,14 @@ public sealed class SetupForm : Form
 
         Controls.Add(new Label
         {
-            Text = "Black Beacon PC Host — Standalone Setup",
+            Text = "Black Beacon PC Host — Installer & Updater",
             Font = new Font("Segoe UI Semibold", 13f),
             Location = new Point(20, 16),
             AutoSize = true
         });
         Controls.Add(new Label
         {
-            Text = "Includes embedded Python & .NET runtime (zero prerequisites required).",
+            Text = "Installs or updates launcher & tools (preserves existing Game\\ & config).",
             ForeColor = Color.FromArgb(156, 166, 184),
             Location = new Point(22, 44),
             AutoSize = true
@@ -69,6 +69,7 @@ public sealed class SetupForm : Form
         _dirBox.Text = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "BlackBeaconPC");
+        _dirBox.TextChanged += (_, _) => UpdateInstallModeUi();
 
         _browseBtn.Text = "Browse...";
         _browseBtn.Location = new Point(452, 99);
@@ -90,12 +91,12 @@ public sealed class SetupForm : Form
         _progress.Size = new Size(516, 14);
         _progress.Style = ProgressBarStyle.Continuous;
 
-        _status.Text = "Ready to extract.";
+        _status.Text = "Ready to install.";
         _status.ForeColor = Color.FromArgb(156, 166, 184);
         _status.Location = new Point(22, 190);
         _status.Size = new Size(370, 22);
 
-        _installBtn.Text = "Extract & Launch";
+        _installBtn.Text = "Install & Launch";
         _installBtn.Location = new Point(400, 194);
         _installBtn.Size = new Size(138, 34);
         _installBtn.FlatStyle = FlatStyle.Flat;
@@ -111,6 +112,83 @@ public sealed class SetupForm : Form
         Controls.Add(_progress);
         Controls.Add(_status);
         Controls.Add(_installBtn);
+
+        UpdateInstallModeUi();
+    }
+
+    private void UpdateInstallModeUi()
+    {
+        string dir = _dirBox.Text.Trim();
+        bool isUpdate = !string.IsNullOrWhiteSpace(dir) &&
+            (File.Exists(Path.Combine(dir, "BlackBeaconLauncher.exe")) ||
+             Directory.Exists(Path.Combine(dir, "scripts")));
+
+        _installBtn.Text = isUpdate ? "Update & Launch" : "Install & Launch";
+        _status.Text = isUpdate
+            ? "Existing install detected (Game\\ & config preserved)."
+            : "Ready to install.";
+    }
+
+    private static bool EnsureTargetProcessesClosed(string targetDir, IWin32Window owner)
+    {
+        string fullTarget = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        string[] names = { "BlackBeaconLauncher", "BBWinHost" };
+        var running = new System.Collections.Generic.List<Process>();
+
+        foreach (string name in names)
+        {
+            foreach (var p in Process.GetProcessesByName(name))
+            {
+                try
+                {
+                    string? exePath = p.MainModule?.FileName;
+                    if (!string.IsNullOrEmpty(exePath) &&
+                        exePath.StartsWith(fullTarget, StringComparison.OrdinalIgnoreCase))
+                    {
+                        running.Add(p);
+                    }
+                    else
+                    {
+                        p.Dispose();
+                    }
+                }
+                catch
+                {
+                    p.Dispose();
+                }
+            }
+        }
+
+        if (running.Count == 0) return true;
+
+        var res = MessageBox.Show(
+            owner,
+            "BlackBeaconLauncher.exe or BBWinHost.exe is currently running from the target folder.\n\nClose them automatically to continue updating?",
+            "Close Running Apps",
+            MessageBoxButtons.YesNo,
+            MessageBoxIcon.Question);
+
+        if (res != DialogResult.Yes)
+        {
+            foreach (var p in running) p.Dispose();
+            return false;
+        }
+
+        foreach (var p in running)
+        {
+            try
+            {
+                if (!p.HasExited)
+                {
+                    p.CloseMainWindow();
+                    if (!p.WaitForExit(2000))
+                        p.Kill();
+                }
+            }
+            catch { }
+            finally { p.Dispose(); }
+        }
+        return true;
     }
 
     private async Task ExtractAndLaunchAsync()
@@ -118,27 +196,49 @@ public sealed class SetupForm : Form
         string targetDir = _dirBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(targetDir)) return;
 
+        bool isUpdate = File.Exists(Path.Combine(targetDir, "BlackBeaconLauncher.exe")) ||
+                        Directory.Exists(Path.Combine(targetDir, "scripts"));
+
+        if (isUpdate && !EnsureTargetProcessesClosed(targetDir, this))
+            return;
+
         _dirBox.Enabled = false;
         _browseBtn.Enabled = false;
         _shortcutChk.Enabled = false;
         _installBtn.Enabled = false;
-        _status.Text = "Extracting files...";
+        _status.Text = isUpdate ? "Updating launcher & tools..." : "Installing files...";
 
         try
         {
             await Task.Run(() =>
             {
+                Directory.CreateDirectory(targetDir);
+
+                if (isUpdate)
+                {
+                    // Clean setup-owned directories to prevent stale/locked-attribute conflicts;
+                    // Game\, launcher_config.json, and _work\ are preserved.
+                    foreach (string sub in new[] { "python_embed", "tools", "scripts", "runtime" })
+                    {
+                        string subPath = Path.Combine(targetDir, sub);
+                        if (Directory.Exists(subPath))
+                            Directory.Delete(subPath, recursive: true);
+                    }
+                }
+
                 using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip")
                     ?? throw new InvalidOperationException("Embedded payload.zip not found.");
                 using var archive = new ZipArchive(stream, ZipArchiveMode.Read);
                 int total = Math.Max(1, archive.Entries.Count);
                 int done = 0;
-                Directory.CreateDirectory(targetDir);
+
+                string fullRoot = Path.GetFullPath(targetDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
 
                 foreach (var entry in archive.Entries)
                 {
                     string destPath = Path.GetFullPath(Path.Combine(targetDir, entry.FullName));
-                    if (!destPath.StartsWith(Path.GetFullPath(targetDir), StringComparison.OrdinalIgnoreCase))
+                    if (!destPath.StartsWith(fullRoot, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(destPath.TrimEnd(Path.DirectorySeparatorChar), fullRoot.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase))
                         continue;
 
                     if (string.IsNullOrEmpty(entry.Name))
@@ -148,6 +248,8 @@ public sealed class SetupForm : Form
                     else
                     {
                         Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
+                        if (File.Exists(destPath))
+                            File.SetAttributes(destPath, FileAttributes.Normal);
                         entry.ExtractToFile(destPath, overwrite: true);
                     }
                     done++;
@@ -157,7 +259,7 @@ public sealed class SetupForm : Form
                         BeginInvoke(() =>
                         {
                             _progress.Value = pct;
-                            _status.Text = $"Extracting ({done}/{total})...";
+                            _status.Text = isUpdate ? $"Updating ({done}/{total})..." : $"Installing ({done}/{total})...";
                         });
                     }
                 }

@@ -158,6 +158,18 @@ namespace CriWareRuntime
         private static extern void criAtomExPlayer_UpdateAll(IntPtr player);
 
         [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetData(IntPtr player, IntPtr buffer, int size);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetFormat(IntPtr player, int format);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetSamplingRate(IntPtr player, int sampling_rate);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetNumChannels(IntPtr player, int num_channels);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
         private static extern void criAtomExCategory_SetVolumeByName(string name, float volume);
 
         [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
@@ -618,6 +630,100 @@ namespace CriWareRuntime
         }
 
         public static string ResolveMediaPathPublic(string path) => ResolveMediaPath(path);
+
+        internal static IntPtr CreateRawAudioPlayer(byte[] audioData, out GCHandle pinnedHandle, float volume, out int format, out int channels, out int sampleRate)
+        {
+            pinnedHandle = default(GCHandle);
+            format = 1; // ADX
+            channels = 2;
+            sampleRate = 44100;
+            if (audioData == null || audioData.Length < 20) return IntPtr.Zero;
+
+            ProbeAndInit();
+            if (!_pluginLoaded || !_atomInitialized) return IntPtr.Zero;
+
+            // Detect ADX (0x80, 0x00) vs HCA
+            if (audioData[0] == 0x80 && audioData[1] == 0x00)
+            {
+                format = 1; // CriAtomEx.Format.ADX
+                channels = audioData[7] > 0 ? audioData[7] : 2;
+                int sr = (audioData[8] << 24) | (audioData[9] << 16) | (audioData[10] << 8) | audioData[11];
+                if (sr > 0) sampleRate = sr;
+            }
+            else if ((audioData[0] & 0x7F) == 'H' && (audioData[1] & 0x7F) == 'C' && (audioData[2] & 0x7F) == 'A')
+            {
+                format = 3; // CriAtomEx.Format.HCA
+                for (int i = 8; i + 12 < Math.Min(audioData.Length, 128); i++)
+                {
+                    if ((audioData[i] & 0x7F) == 'f' && (audioData[i + 1] & 0x7F) == 'm' && (audioData[i + 2] & 0x7F) == 't')
+                    {
+                        channels = audioData[i + 4] > 0 ? audioData[i + 4] : 2;
+                        int sr = (audioData[i + 5] << 16) | (audioData[i + 6] << 8) | audioData[i + 7];
+                        if (sr > 0) sampleRate = sr;
+                        break;
+                    }
+                }
+            }
+
+            try
+            {
+                IntPtr player = criAtomExPlayer_Create(IntPtr.Zero, IntPtr.Zero, 0);
+                if (player == IntPtr.Zero) return IntPtr.Zero;
+
+                pinnedHandle = GCHandle.Alloc(audioData, GCHandleType.Pinned);
+                IntPtr ptr = pinnedHandle.AddrOfPinnedObject();
+                criAtomExPlayer_SetFormat(player, format);
+                criAtomExPlayer_SetNumChannels(player, channels);
+                criAtomExPlayer_SetSamplingRate(player, sampleRate);
+                criAtomExPlayer_SetData(player, ptr, audioData.Length);
+                criAtomExPlayer_SetVolume(player, volume);
+                criAtomExPlayer_UpdateAll(player);
+                return player;
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"[CriManaImpl] CreateRawAudioPlayer failed: {ex.Message}");
+                if (pinnedHandle.IsAllocated) pinnedHandle.Free();
+                pinnedHandle = default(GCHandle);
+                return IntPtr.Zero;
+            }
+        }
+
+        internal static void StartAudioPlayer(IntPtr player)
+        {
+            if (player == IntPtr.Zero) return;
+            try { criAtomExPlayer_Start(player); } catch { }
+        }
+
+        internal static void PauseAudioPlayer(IntPtr player, bool sw)
+        {
+            if (player == IntPtr.Zero) return;
+            try { criAtomExPlayer_Pause(player, sw); } catch { }
+        }
+
+        internal static void SetAudioPlayerVolume(IntPtr player, float vol)
+        {
+            if (player == IntPtr.Zero) return;
+            try
+            {
+                criAtomExPlayer_SetVolume(player, vol);
+                criAtomExPlayer_UpdateAll(player);
+            }
+            catch { }
+        }
+
+        internal static int GetAudioPlayerStatus(IntPtr player)
+        {
+            if (player == IntPtr.Zero) return 0;
+            try { return criAtomExPlayer_GetStatus(player); } catch { return 0; }
+        }
+
+        internal static void DestroyAudioPlayer(IntPtr player)
+        {
+            if (player == IntPtr.Zero) return;
+            try { criAtomExPlayer_Stop(player); } catch { }
+            try { criAtomExPlayer_Destroy(player); } catch { }
+        }
     }
 
     internal static class UsmVpxDecoder
@@ -780,11 +886,17 @@ namespace CriWareRuntime
 
         public static bool ParseUsmFrames(string usmPath, out int width, out int height, out double fps, out List<byte[]> frames)
         {
-            width = 0; height = 0; fps = 30.0; frames = null;
+            return ParseUsmMedia(usmPath, out width, out height, out fps, out frames, out _);
+        }
+
+        public static bool ParseUsmMedia(string usmPath, out int width, out int height, out double fps, out List<byte[]> frames, out Dictionary<int, byte[]> audioTracks)
+        {
+            width = 0; height = 0; fps = 30.0; frames = null; audioTracks = null;
             if (string.IsNullOrEmpty(usmPath) || !File.Exists(usmPath)) return false;
 
             byte[] data = File.ReadAllBytes(usmPath);
             byte[] ivf;
+            var trackStreams = new Dictionary<int, MemoryStream>();
             using (var ivfMs = new MemoryStream())
             {
                 int pos = 0;
@@ -793,19 +905,44 @@ namespace CriWareRuntime
                     uint csz = ReadU32BE(data, pos + 4);
                     ushort doff = ReadU16BE(data, pos + 8);
                     ushort pad = ReadU16BE(data, pos + 10);
+                    byte chno = data[pos + 12];
                     byte dtype = (byte)(data[pos + 15] & 0x0F);
                     int nextPos = pos + 8 + (int)csz;
                     if (nextPos > data.Length || csz < 8) break;
-                    if (data[pos] == '@' && data[pos + 1] == 'S' && data[pos + 2] == 'F' && data[pos + 3] == 'V' && dtype == 0)
+                    if (dtype == 0)
                     {
                         int start = pos + 8 + doff;
                         int end = nextPos - pad;
                         if (end > start && start >= pos && end <= data.Length)
-                            ivfMs.Write(data, start, end - start);
+                        {
+                            if (data[pos] == '@' && data[pos + 1] == 'S' && data[pos + 2] == 'F' && data[pos + 3] == 'V')
+                            {
+                                ivfMs.Write(data, start, end - start);
+                            }
+                            else if (data[pos] == '@' && data[pos + 1] == 'S' && data[pos + 2] == 'F' && data[pos + 3] == 'A')
+                            {
+                                if (!trackStreams.TryGetValue(chno, out var ms))
+                                {
+                                    ms = new MemoryStream();
+                                    trackStreams[chno] = ms;
+                                }
+                                ms.Write(data, start, end - start);
+                            }
+                        }
                     }
                     pos = nextPos;
                 }
                 ivf = ivfMs.ToArray();
+            }
+
+            if (trackStreams.Count > 0)
+            {
+                audioTracks = new Dictionary<int, byte[]>();
+                foreach (var kv in trackStreams)
+                {
+                    if (kv.Value.Length > 0) audioTracks[kv.Key] = kv.Value.ToArray();
+                    kv.Value.Dispose();
+                }
             }
 
             if (ivf.Length < 32 || ivf[0] != 'D' || ivf[1] != 'K' || ivf[2] != 'I' || ivf[3] != 'F')
@@ -878,6 +1015,14 @@ namespace CriWareRuntime
             public bool Prepared;
             public bool PlayEnded;
             public bool Disposed;
+            public Dictionary<int, byte[]> AudioTracks;
+            public int AudioTrack;
+            public float Volume = 1.0f;
+            public IntPtr AudioPlayer;
+            public GCHandle AudioPin;
+            public bool TargetBound;
+            public bool MaterialDiagLogged;
+            public bool NoTargetDiagLogged;
         }
 
         private static readonly ConditionalWeakTable<object, ManaPlayerState> _states = new ConditionalWeakTable<object, ManaPlayerState>();
@@ -899,24 +1044,175 @@ namespace CriWareRuntime
             }
         }
 
+        private static System.Reflection.FieldInfo FindFieldRecursive(Type t, string name)
+        {
+            while (t != null)
+            {
+                var f = t.GetField(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly);
+                if (f != null) return f;
+                t = t.BaseType;
+            }
+            return null;
+        }
+
+        private static System.Reflection.PropertyInfo FindPropertyRecursive(Type t, string name)
+        {
+            while (t != null)
+            {
+                var p = t.GetProperty(name, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly);
+                if (p != null) return p;
+                t = t.BaseType;
+            }
+            return null;
+        }
+
+        private static string GetGoPath(Transform tr)
+        {
+            if (tr == null) return "null";
+            var sb = new System.Text.StringBuilder(tr.name);
+            var cur = tr.parent;
+            while (cur != null)
+            {
+                sb.Insert(0, cur.name + "/");
+                cur = cur.parent;
+            }
+            return sb.ToString();
+        }
+
         private static void BindTargetTexture(ManaPlayerState st)
         {
             if (st == null || st.Controller == null || st.Tex == null) return;
             try
             {
                 var t = st.Controller.GetType();
-                Graphic target = null;
-                var tf = t.GetField("target", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
-                if (tf != null) target = tf.GetValue(st.Controller) as Graphic;
-                if (target == null && st.Controller is Component comp)
-                    target = comp.GetComponent<RawImage>();
-                if (target is RawImage raw)
+                var comp = st.Controller as Component;
+
+                Graphic targetGraphic = null;
+                Renderer targetRend = null;
+                foreach (var name in new[] { "target", "_target", "Target" })
+                {
+                    var tf = FindFieldRecursive(t, name);
+                    if (tf != null)
+                    {
+                        object tv = tf.GetValue(st.Controller);
+                        if (targetGraphic == null) targetGraphic = tv as Graphic;
+                        if (targetRend == null) targetRend = tv as Renderer;
+                    }
+                    var tp = FindPropertyRecursive(t, name);
+                    if (tp != null && tp.GetIndexParameters().Length == 0)
+                    {
+                        object tv = tp.GetValue(st.Controller, null);
+                        if (targetGraphic == null) targetGraphic = tv as Graphic;
+                        if (targetRend == null) targetRend = tv as Renderer;
+                    }
+                }
+                if (targetGraphic == null && comp != null)
+                    targetGraphic = comp.GetComponent<RawImage>()
+                                 ?? comp.GetComponentInChildren<RawImage>(true)
+                                 ?? comp.GetComponent<Graphic>()
+                                 ?? comp.GetComponentInChildren<Graphic>(true);
+                if (targetRend == null && comp != null)
+                    targetRend = comp.GetComponent<Renderer>()
+                              ?? comp.GetComponentInChildren<Renderer>(true);
+
+                // Bind CriManaMovieMaterial / CriManaMovieMaterialBase material & Renderer
+                var matField = FindFieldRecursive(t, "_material");
+                var matProp = FindPropertyRecursive(t, "material");
+                Material mat = (matField != null ? matField.GetValue(st.Controller) as Material : null)
+                            ?? (matProp != null ? matProp.GetValue(st.Controller, null) as Material : null);
+                if (mat == null)
+                {
+                    var origMatField = FindFieldRecursive(t, "originalMaterial");
+                    if (origMatField != null) mat = origMatField.GetValue(st.Controller) as Material;
+                }
+                if (mat == null && targetRend != null)
+                    mat = targetRend.material;
+
+                bool uiMode = targetGraphic != null;
+                var uiModeField = FindFieldRecursive(t, "_uiRenderMode");
+                if (uiModeField != null && uiModeField.GetValue(st.Controller) is bool bUi && bUi) uiMode = true;
+
+                if (mat == null && (matField != null || matProp != null || targetGraphic != null || targetRend != null))
+                {
+                    Shader sh = (uiMode ? Shader.Find("UI/Default") : Shader.Find("Unlit/Texture"))
+                             ?? Shader.Find("UI/Default")
+                             ?? Shader.Find("Sprites/Default");
+                    if (sh != null)
+                    {
+                        mat = new Material(sh) { name = "BB_ManaMovieMat" };
+                        if (matField != null) matField.SetValue(st.Controller, mat);
+                        if (matProp != null && matProp.CanWrite) matProp.SetValue(st.Controller, mat, null);
+                    }
+                }
+
+                string origShader = "none";
+                string finalShader = "none";
+                if (mat != null)
+                {
+                    origShader = mat.shader != null ? mat.shader.name : "null";
+                    bool isYuvShader = origShader.IndexOf("CriMana", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || origShader.IndexOf("Sofdec", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || origShader.IndexOf("Yuv", StringComparison.OrdinalIgnoreCase) >= 0
+                                    || (mat.HasProperty("_TextureY") && !mat.HasProperty("_MainTex"));
+                    if (isYuvShader || mat.shader == null)
+                    {
+                        Shader repl = (uiMode ? Shader.Find("UI/Default") : Shader.Find("Unlit/Texture"))
+                                   ?? Shader.Find("UI/Default")
+                                   ?? Shader.Find("Sprites/Default");
+                        if (repl != null) mat.shader = repl;
+                    }
+                    finalShader = mat.shader != null ? mat.shader.name : "null";
+                    mat.mainTexture = st.Tex;
+                    if (mat.HasProperty("_MainTex")) mat.SetTexture("_MainTex", st.Tex);
+                    if (mat.HasProperty("_Color")) mat.SetColor("_Color", Color.white);
+                    mat.mainTextureScale = Vector2.one;
+                    mat.mainTextureOffset = Vector2.zero;
+                }
+
+                if (targetGraphic is RawImage raw)
                 {
                     raw.texture = st.Tex;
                     raw.uvRect = new Rect(0, 0, 1, 1);
                     raw.enabled = true;
                     raw.color = Color.white;
+                    if (mat != null) raw.material = mat;
                     if (!raw.gameObject.activeSelf) raw.gameObject.SetActive(true);
+                }
+                else if (targetGraphic != null)
+                {
+                    if (mat != null) targetGraphic.material = mat;
+                    targetGraphic.color = Color.white;
+                    targetGraphic.enabled = true;
+                    targetGraphic.SetMaterialDirty();
+                    if (!targetGraphic.gameObject.activeSelf) targetGraphic.gameObject.SetActive(true);
+                }
+
+                var availField = FindFieldRecursive(t, "<isMaterialAvailable>k__BackingField");
+                if (availField != null && mat != null) availField.SetValue(st.Controller, true);
+
+                if (targetRend != null && mat != null)
+                {
+                    targetRend.material = mat;
+                    targetRend.enabled = true;
+                    if (!targetRend.gameObject.activeSelf) targetRend.gameObject.SetActive(true);
+                }
+
+                st.TargetBound = (targetGraphic != null || targetRend != null);
+
+                if (st.TargetBound && !st.MaterialDiagLogged)
+                {
+                    st.MaterialDiagLogged = true;
+                    Debug.Log($"[CriManaImpl] Bound target ctrl={t.Name} mat={(mat != null ? mat.name : "null")} shader={origShader}->{finalShader} graphic={(targetGraphic != null ? targetGraphic.GetType().Name + ":" + targetGraphic.name : "none")} rend={(targetRend != null ? targetRend.name : "none")} act={(comp != null ? comp.gameObject.activeInHierarchy.ToString() : "n/a")}");
+                }
+                else if (!st.TargetBound && !st.NoTargetDiagLogged && st.Playing)
+                {
+                    st.NoTargetDiagLogged = true;
+                    string goPath = comp != null ? GetGoPath(comp.transform) : "n/a";
+                    string actSelf = comp != null ? comp.gameObject.activeSelf.ToString() : "n/a";
+                    var comps = comp != null ? string.Join(",", Array.ConvertAll(comp.GetComponents<Component>(), c => c != null ? c.GetType().Name : "null")) : "none";
+                    var childGfx = comp != null ? string.Join(",", Array.ConvertAll(comp.GetComponentsInChildren<Graphic>(true), g => g != null ? g.GetType().Name + ":" + g.name : "null")) : "none";
+                    var parentGfx = (comp != null && comp.transform.parent != null) ? string.Join(",", Array.ConvertAll(comp.transform.parent.GetComponentsInChildren<Graphic>(true), g => g != null ? g.GetType().Name + ":" + g.name : "null")) : "none";
+                    Debug.Log($"[CriManaImpl] No target yet ctrl={t.Name} go={goPath} act={actSelf} comps=[{comps}] childGfx=[{childGfx}] parentGfx=[{parentGfx}]");
                 }
             }
             catch { }
@@ -939,6 +1235,50 @@ namespace CriWareRuntime
                 UsmVpxDecoder.DestroyContext(st.VpxCtx);
                 st.VpxCtx = IntPtr.Zero;
             }
+            StopAudio(st);
+        }
+
+        private static void StopAudio(ManaPlayerState st)
+        {
+            if (st.AudioPlayer != IntPtr.Zero)
+            {
+                CriWareImpl.DestroyAudioPlayer(st.AudioPlayer);
+                st.AudioPlayer = IntPtr.Zero;
+            }
+            if (st.AudioPin.IsAllocated)
+            {
+                st.AudioPin.Free();
+                st.AudioPin = default(GCHandle);
+            }
+        }
+
+        private static void StartAudio(ManaPlayerState st)
+        {
+            StopAudio(st);
+            if (st.AudioTracks == null || st.AudioTracks.Count == 0) return;
+
+            int track = st.AudioTrack;
+            byte[] audioBytes = null;
+            if (!st.AudioTracks.TryGetValue(track, out audioBytes))
+            {
+                if (!st.AudioTracks.TryGetValue(0, out audioBytes))
+                {
+                    foreach (var kv in st.AudioTracks) { track = kv.Key; audioBytes = kv.Value; break; }
+                }
+                else
+                {
+                    track = 0;
+                }
+            }
+            if (audioBytes == null || audioBytes.Length < 20) return;
+
+            st.AudioPlayer = CriWareImpl.CreateRawAudioPlayer(audioBytes, out st.AudioPin, st.Volume, out int fmt, out int ch, out int sr);
+            if (st.AudioPlayer != IntPtr.Zero)
+            {
+                CriWareImpl.StartAudioPlayer(st.AudioPlayer);
+                int status = CriWareImpl.GetAudioPlayerStatus(st.AudioPlayer);
+                Debug.Log($"[CriManaImpl] Audio started: {Path.GetFileName(st.SourcePath)} track={track} fmt={fmt} ch={ch} sr={sr} bytes={audioBytes.Length} status={status}");
+            }
         }
 
         private static bool DecodeNextFrame(ManaPlayerState st)
@@ -955,6 +1295,7 @@ namespace CriWareRuntime
                 {
                     st.Playing = false;
                     st.PlayEnded = true;
+                    StopAudio(st);
                     return false;
                 }
                 st.FrameIdx = 0;
@@ -962,6 +1303,7 @@ namespace CriWareRuntime
                 UsmVpxDecoder.DestroyContext(st.VpxCtx);
                 st.VpxCtx = UsmVpxDecoder.CreateContext();
                 if (st.VpxCtx == IntPtr.Zero) return false;
+                StartAudio(st);
             }
 
             int w = st.Width, h = st.Height;
@@ -990,6 +1332,8 @@ namespace CriWareRuntime
         internal static void TickState(ManaPlayerState st, float dt)
         {
             if (!st.Playing || st.Paused || st.Disposed || st.Frames == null) return;
+            if (!st.TargetBound && st.Tex != null && st.Controller != null)
+                BindTargetTexture(st);
             double frameDur = 1.0 / (st.Fps > 1.0 ? st.Fps : 30.0);
             st.AccumTime += dt;
             if (st.AccumTime >= frameDur)
@@ -1012,7 +1356,7 @@ namespace CriWareRuntime
                 Debug.LogWarning($"[CriManaImpl] SetFile: could not resolve {moviePath}");
                 return false;
             }
-            if (!UsmVpxDecoder.ParseUsmFrames(resolved, out int w, out int h, out double fps, out var frames))
+            if (!UsmVpxDecoder.ParseUsmMedia(resolved, out int w, out int h, out double fps, out var frames, out var audioTracks))
                 return false;
 
             ReleaseNative(st);
@@ -1027,7 +1371,9 @@ namespace CriWareRuntime
             st.Height = h;
             st.Fps = fps;
             st.Frames = frames;
-            Debug.Log($"[CriManaImpl] SetFile({moviePath}) -> {Path.GetFileName(resolved)} ({w}x{h}, {frames.Count} frames)");
+            st.AudioTracks = audioTracks;
+            int trackCount = audioTracks != null ? audioTracks.Count : 0;
+            Debug.Log($"[CriManaImpl] SetFile({moviePath}) -> {Path.GetFileName(resolved)} ({w}x{h}, {frames.Count} frames, audioTracks={trackCount})");
             return true;
         }
 
@@ -1047,6 +1393,7 @@ namespace CriWareRuntime
             st.Playing = true;
             if (!st.Prepared) DecodeNextFrame(st);
             else BindTargetTexture(st);
+            StartAudio(st);
         }
 
         public static void Stop(object playerObj)
@@ -1063,7 +1410,11 @@ namespace CriWareRuntime
         public static void Pause(object playerObj, bool sw)
         {
             var st = GetOrCreateState(playerObj);
-            if (st != null) st.Paused = sw;
+            if (st != null)
+            {
+                st.Paused = sw;
+                CriWareImpl.PauseAudioPlayer(st.AudioPlayer, sw);
+            }
         }
 
         public static bool IsPaused(object playerObj)
@@ -1088,9 +1439,21 @@ namespace CriWareRuntime
             return 0; // Stop
         }
 
-        public static void SetAudioTrack(object playerObj, int track) { }
+        public static void SetAudioTrack(object playerObj, int track)
+        {
+            var st = GetOrCreateState(playerObj);
+            if (st == null) return;
+            st.AudioTrack = track >= 0 ? track : 0;
+        }
         public static void SetSubAudioTrack(object playerObj, int track) { }
-        public static void SetVolume(object playerObj, float vol) { }
+        public static void SetVolume(object playerObj, float vol)
+        {
+            var st = GetOrCreateState(playerObj);
+            if (st == null) return;
+            st.Volume = vol < 0f ? 0f : vol;
+            if (st.AudioPlayer != IntPtr.Zero)
+                CriWareImpl.SetAudioPlayerVolume(st.AudioPlayer, st.Volume);
+        }
 
         public static void Dispose(object playerObj)
         {
