@@ -2,9 +2,9 @@
 
 Native Windows x64 Unity host, patcher, and auto-updating launcher for **Black Beacon (Cerulean Eternity)** — runs directly on Windows without any Android emulator.
 
-> **Disclaimer:** This repository and its releases contain **zero** game assets, APK/game DLLs, or proprietary CRIWARE binaries. You must supply your own game files during initial setup.
+> **Testing Phase:** This project is still in an active testing phase, so expect bugs and rough edges. If you run into any issues, please report them on the [GitHub Issues](https://github.com/KoDPlayz/Monolith-WinHost/issues) page (include a screenshot and your `player.log` if possible).
 
-> **GPU Compatibility Notice:** **AMD GPUs and AMD iGPUs are NOT supported for now.** The Windows host currently requires an **NVIDIA GPU** (AMD's Windows OpenGL drivers do not expose the OpenGL ES 3 context required by the build and fail at `InitializeEngineGraphics`). Support for AMD GPUs will be added in a future update.
+> **GPU Compatibility Notice:** **AMD GPUs and AMD iGPUs are NOT supported for now.** The Windows host currently requires an **NVIDIA GPU** (AMD's Windows OpenGL drivers do not expose the OpenGL ES 3 context required by the build and fail at `InitializeEngineGraphics`). I will add support for AMD GPUs in a future update.
 
 ---
 
