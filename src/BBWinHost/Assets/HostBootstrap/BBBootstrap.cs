@@ -2854,6 +2854,20 @@ local function _bb_chapter_detail_state(ui, method)
   local current_room = 'unknown'
   local node24_first_room = 'unknown'
   local node24_last_room = 'unknown'
+  local episode_id = 'unknown'
+  local chapter_state = {}
+  local ui_state = {}
+  if type(ui) == 'table' then
+    for key, value in pairs(ui) do
+      local key_name = string.lower(tostring(key))
+      if type(value) ~= 'table' and type(value) ~= 'function'
+         and (string.find(key_name, 'chapter', 1, true) or string.find(key_name, 'node', 1, true)
+           or string.find(key_name, 'progress', 1, true) or string.find(key_name, 'story', 1, true)
+           or string.find(key_name, 'point', 1, true) or string.find(key_name, 'area', 1, true)) then
+        table.insert(ui_state, tostring(key) .. '=' .. tostring(value))
+      end
+    end
+  end
   pcall(function()
     if ChapterMgr and ChapterMgr.check_node_is_first_save_suc then
       node24_cleared = tostring(ChapterMgr:check_node_is_first_save_suc(24))
@@ -2867,12 +2881,62 @@ local function _bb_chapter_detail_state(ui, method)
     if type(node_cfg) == 'table' then
       node24_first_room = tostring(node_cfg.FirstRoomId)
       node24_last_room = tostring(node_cfg.LastRoomId)
+      episode_id = tostring(node_cfg.EpisodeId)
+      if ChapterMgr and ChapterMgr.get_chapter_by_episode then
+        local chapter = ChapterMgr:get_chapter_by_episode(node_cfg.EpisodeId)
+        if type(chapter) == 'table' then
+          for key, value in pairs(chapter) do
+            local key_name = string.lower(tostring(key))
+            if string.find(key_name, 'node', 1, true) or string.find(key_name, 'progress', 1, true)
+               or string.find(key_name, 'story', 1, true) or string.find(key_name, 'clear', 1, true)
+               or string.find(key_name, 'finish', 1, true) or string.find(key_name, 'save', 1, true)
+               or string.find(key_name, 'point', 1, true) then
+              if type(value) ~= 'table' and type(value) ~= 'function' then
+                table.insert(chapter_state, tostring(key) .. '=' .. tostring(value))
+              elseif type(value) == 'table' then
+                local values = {}
+                for child_key, child_value in pairs(value) do
+                  if type(child_value) ~= 'table' and type(child_value) ~= 'function' then
+                    table.insert(values, tostring(child_key) .. ':' .. tostring(child_value))
+                    if #values >= 32 then break end
+                  end
+                end
+                table.sort(values)
+                table.insert(chapter_state, tostring(key) .. '={' .. table.concat(values, ',') .. '}')
+              end
+            end
+          end
+        end
+      end
     end
   end)
+  table.sort(chapter_state)
+  table.sort(ui_state)
+  local function config_values(getter, config_id)
+    if not ShareRes or type(ShareRes[getter]) ~= 'function' then return '<getter unavailable>' end
+    local ok, config = pcall(ShareRes[getter], config_id)
+    if not ok then return '<lookup failed: ' .. tostring(config) .. '>' end
+    if type(config) ~= 'table' then return tostring(config) end
+    local values = {}
+    for key, value in pairs(config) do
+      local key_name = string.lower(tostring(key))
+      if type(value) ~= 'table' and type(value) ~= 'function'
+         and (string.find(key_name, 'id', 1, true) or string.find(key_name, 'progress', 1, true)
+           or string.find(key_name, 'clear', 1, true) or string.find(key_name, 'finish', 1, true)
+           or string.find(key_name, 'story', 1, true)) then
+        table.insert(values, tostring(key) .. '=' .. tostring(value))
+      end
+    end
+    table.sort(values)
+    return table.concat(values, ',')
+  end
+  local point14 = config_values('get_chapter_point_cfg', 100014)
+  local point16 = config_values('get_chapter_point_cfg', 100016)
+  local area16 = config_values('get_chapter_area_cfg', 16)
   CS.UnityEngine.Debug.LogWarning(string.format(
-    '[BBHost-Guard] ui_chapter_detail.%s refresh state: node24_cleared=%s node24_rooms=%s-%s current_node=%s current_room=%s room101401_in_cleared_node=%s',
-    tostring(method), node24_cleared, node24_first_room, node24_last_room,
-    current_node, current_room, tostring(node24_cleared == 'true' and node24_first_room == '101401' and node24_last_room == '101401')))
+    '[BBHost-Guard] ui_chapter_detail.%s progress: ui_fields=[%s] chapter_episode=%s node24_first_save=%s node24_rooms=%s-%s current_node=%s current_room=%s chapter_flags=[%s] point100014={%s} point100016={%s} area16={%s}',
+    tostring(method), table.concat(ui_state, ';'), episode_id, node24_cleared, node24_first_room, node24_last_room,
+    current_node, current_room, table.concat(chapter_state, ';'), point14, point16, area16))
 end
 
 local function _bb_guard_nil_pairs(func, label)
@@ -2930,6 +2994,18 @@ local function _bb_chapter_area_ids(ui)
   return #ids > 0 and table.concat(ids, ',') or '<not exposed on UI>'
 end
 
+local function _bb_chapter_area_exists(ui, requested_area)
+  if type(ui) ~= 'table' then return nil end
+  local found_area_table = false
+  for key, value in pairs(ui) do
+    if string.find(string.lower(tostring(key)), 'area', 1, true) and type(value) == 'table' then
+      found_area_table = true
+      if value[requested_area] ~= nil then return true end
+    end
+  end
+  return found_area_table and false or nil
+end
+
 local function _bb_guard_chapter_detail_ui(m)
   if type(m) ~= 'table' or m._bb_chapter_detail_guarded then return end
   m._bb_chapter_detail_guarded = true
@@ -2948,6 +3024,60 @@ local function _bb_guard_chapter_detail_ui(m)
       end
     end
   end
+  if type(m.refresh_button_state) == 'function' then
+    local orig_refresh_button_state = m.refresh_button_state
+    m.refresh_button_state = function(self, ...)
+      if type(self) ~= 'table' or type(self.v_uiobjects) ~= 'table' then
+        CS.UnityEngine.Debug.LogWarning(string.format(
+          '[BBHost-Guard] ui_chapter_detail.refresh_button_state skipped: v_uiobjects=%s source=%s',
+          tostring(type(self) == 'table' and self.v_uiobjects or nil),
+          tostring(debug and debug.traceback and string.gsub(debug.traceback('', 2) or '', '[\r\n]+', ' | ') or '<unavailable>')))
+        _bb_chapter_detail_state(self, 'refresh_button_state')
+        return
+      end
+      return orig_refresh_button_state(self, ...)
+    end
+  end
+  if type(m.refresh_chapter_txt) == 'function' then
+    local orig_refresh_chapter_txt = m.refresh_chapter_txt
+    m.refresh_chapter_txt = function(self, ...)
+      if type(self) ~= 'table' or type(self.v_uicompents) ~= 'table' then
+        CS.UnityEngine.Debug.LogWarning(string.format(
+          '[BBHost-Guard] ui_chapter_detail.refresh_chapter_txt skipped: v_uicompents=%s',
+          tostring(type(self) == 'table' and self.v_uicompents or nil)))
+        return
+      end
+      return orig_refresh_chapter_txt(self, ...)
+    end
+  end
+  if type(m.refresh_all_detail_group) == 'function' then
+    local orig_refresh_all = m.refresh_all_detail_group
+    m.refresh_all_detail_group = function(self, ...)
+      local res = _bb_pack(orig_refresh_all(self, ...))
+      if type(self) == 'table' and type(self.v_all_area_data) == 'table'
+         and type(self.v_detail_group_item_map) == 'table'
+         and type(self.create_single_detail_group) == 'function' then
+        local indices = {}
+        for idx, data in pairs(self.v_all_area_data) do
+          if type(idx) == 'number' and type(data) == 'table' then
+            table.insert(indices, idx)
+          end
+        end
+        table.sort(indices)
+        for _, idx in ipairs(indices) do
+          local data = self.v_all_area_data[idx]
+          local area_id = type(data.area_cfg) == 'table' and data.area_cfg.Id or nil
+          if area_id ~= nil and self.v_detail_group_item_map[area_id] == nil then
+            CS.UnityEngine.Debug.LogWarning(string.format(
+              '[BBHost-Guard] ui_chapter_detail.refresh_all_detail_group creating sparse area idx=%s area=%s',
+              tostring(idx), tostring(area_id)))
+            self:create_single_detail_group(idx, data)
+          end
+        end
+      end
+      return _bb_unpack(res, 1)
+    end
+  end
   if type(m.refresh) == 'function' then
     local orig_refresh = m.refresh
     m.refresh = function(self, ...)
@@ -2963,21 +3093,36 @@ local function _bb_guard_chapter_detail_ui(m)
         local value = select(i, ...)
         if type(value) == 'number' then table.insert(requested, tostring(value)) end
       end
+      local requested_area = select(1, ...)
+      if type(requested_area) == 'number' and requested_area < 1000
+         and _bb_chapter_area_exists(self, requested_area) == false then
+        CS.UnityEngine.Debug.LogWarning(string.format(
+          '[BBHost-Guard] ui_chapter_detail.move_to_target_area_point skipped absent area=%s point=%s configured_areas=%s source=%s',
+          tostring(requested_area), tostring(select(2, ...)), _bb_chapter_area_ids(self),
+          tostring(debug and debug.traceback and string.gsub(debug.traceback('', 2) or '', '[\r\n]+', ' | ') or '<unavailable>')))
+        return false
+      end
       if table.concat(requested, ',') ~= '' then
         CS.UnityEngine.Debug.Log(string.format(
           '[BBHost-Guard] ui_chapter_detail.move_to_target_area_point lookup requested=%s configured_areas=%s',
           table.concat(requested, ','), _bb_chapter_area_ids(self)))
       end
-      local result = _bb_pack(pcall(orig_move, self, ...))
-      if result[1] then
-        return _bb_unpack(result, 2)
+      if type(self) == 'table' and type(requested_area) == 'number'
+         and type(self.v_detail_group_item_map) == 'table'
+         and self.v_detail_group_item_map[requested_area] == nil
+         and type(self.v_all_area_data) == 'table'
+         and type(self.create_single_detail_group) == 'function' then
+        for idx, data in pairs(self.v_all_area_data) do
+          if type(data) == 'table' and type(data.area_cfg) == 'table' and data.area_cfg.Id == requested_area then
+            CS.UnityEngine.Debug.LogWarning(string.format(
+              '[BBHost-Guard] ui_chapter_detail.move_to_target_area_point created missing group idx=%s area=%s',
+              tostring(idx), tostring(requested_area)))
+            self:create_single_detail_group(idx, data)
+            break
+          end
+        end
       end
-      local err = tostring(result[2])
-      if not string.find(err, '获取目标区域失败', 1, true) then error(result[2], 0) end
-      CS.UnityEngine.Debug.LogWarning(string.format(
-        '[BBHost-Guard] ui_chapter_detail.move_to_target_area_point skipped missing area/point: requested=%s available=%s',
-        table.concat(requested, ','), _bb_chapter_area_ids(self)))
-      return false
+      return orig_move(self, ...)
     end
   end
   local area_methods = {}
@@ -2993,6 +3138,15 @@ local function _bb_guard_chapter_detail_ui(m)
     local method_name_capture = name
     local orig = m[name]
     m[name] = function(self, ...)
+      local requested_area = select(1, ...)
+      if type(requested_area) == 'number' and requested_area < 1000
+         and _bb_chapter_area_exists(self, requested_area) == false then
+        CS.UnityEngine.Debug.LogWarning(string.format(
+          '[BBHost-Guard] ui_chapter_detail.%s skipped absent area=%s configured_areas=%s source=%s',
+          tostring(method_name_capture), tostring(requested_area), _bb_chapter_area_ids(self),
+          tostring(debug and debug.traceback and string.gsub(debug.traceback('', 2) or '', '[\r\n]+', ' | ') or '<unavailable>')))
+        return false
+      end
       local requested = {}
       for i = 1, select('#', ...) do
         local value = select(i, ...)
@@ -3004,13 +3158,7 @@ local function _bb_guard_chapter_detail_ui(m)
           '[BBHost-Guard] ui_chapter_detail.%s lookup requested=%s configured_areas=%s',
           tostring(method_name_capture), table.concat(requested, ','), _bb_chapter_area_ids(self)))
       end
-      local result = _bb_pack(pcall(orig, self, ...))
-      if result[1] then return _bb_unpack(result, 2) end
-      if not string.find(tostring(result[2]), '获取目标区域失败', 1, true) then error(result[2], 0) end
-      CS.UnityEngine.Debug.LogWarning(string.format(
-        '[BBHost-Guard] ui_chapter_detail.%s skipped missing area/point: requested=%s configured_areas=%s',
-        tostring(method_name_capture), table.concat(requested, ','), _bb_chapter_area_ids(self)))
-      return false
+      return orig(self, ...)
     end
   end
 end
@@ -3018,30 +3166,22 @@ end
 local function _bb_guard_chapter_detail_info(m)
   if type(m) ~= 'table' or m._bb_chapter_detail_info_guarded then return end
   m._bb_chapter_detail_info_guarded = true
-  local function guard_missing_area(method_name)
-    local orig = m[method_name]
-    if type(orig) ~= 'function' then return end
-    m[method_name] = function(self, ...)
-      local result = _bb_pack(pcall(orig, self, ...))
-      if result[1] then
-        return _bb_unpack(result, 2)
+  if type(m.try_move_to_target_area_point) == 'function' then
+    local orig_try_move = m.try_move_to_target_area_point
+    m.try_move_to_target_area_point = function(self, ...)
+      local requested_area = select(1, ...)
+      local detail_ui = UIMgr and UIMgr.try_get_loaded_ui and UIMgr:try_get_loaded_ui('ui_chapter_detail')
+      if type(requested_area) == 'number' and requested_area < 1000
+         and _bb_chapter_area_exists(detail_ui, requested_area) == false then
+        CS.UnityEngine.Debug.LogWarning(string.format(
+          '[BBHost-Guard] ui_chapter_detail_info.try_move_to_target_area_point skipped absent area=%s configured_areas=%s source=%s',
+          tostring(requested_area), _bb_chapter_area_ids(detail_ui),
+          tostring(debug and debug.traceback and string.gsub(debug.traceback('', 2) or '', '[\r\n]+', ' | ') or '<unavailable>')))
+        return false
       end
-      local err = tostring(result[2])
-      if not string.find(err, '获取目标区域失败', 1, true) then error(result[2], 0) end
-      local requested = {}
-      for i = 1, select('#', ...) do
-        local value = select(i, ...)
-        if type(value) == 'number' then table.insert(requested, tostring(value)) end
-      end
-      CS.UnityEngine.Debug.LogWarning(string.format(
-        '[BBHost-Guard] ui_chapter_detail_info.%s skipped missing area/point: requested=%s source=%s',
-        method_name, table.concat(requested, ','),
-        tostring(debug and debug.traceback and string.gsub(debug.traceback('', 2) or '', '[\r\n]+', ' | ') or '<unavailable>')))
-      return false
+      return orig_try_move(self, ...)
     end
   end
-  guard_missing_area('try_move_to_target_area_point')
-  guard_missing_area('_click_next_btn')
 end
 
 local function _bb_guard_scene_logic_npc(m)
