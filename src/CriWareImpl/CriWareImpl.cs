@@ -226,9 +226,9 @@ namespace CriWareRuntime
                         0, 0, 0,
                         32, 16,
                         0, 0,
-                        48000, 2, 0,
+                        96000, 2, 0,
                         false, 60.0f,
-                        512, 16,
+                        2048, 16,
                         32, 32, 2400.0f,
                         1, false, 0);
                 }
@@ -243,7 +243,24 @@ namespace CriWareRuntime
                     IntPtr stdVp = IntPtr.Zero;
                     IntPtr streamVp = IntPtr.Zero;
                     IntPtr wavVp = IntPtr.Zero;
-                    try { stdVp = criAtomExVoicePool_AllocateStandardVoicePool(IntPtr.Zero, IntPtr.Zero, 0); } catch { }
+                    try
+                    {
+                        IntPtr cfgStd = Marshal.AllocHGlobal(48);
+                        for (int i = 0; i < 12; i++) Marshal.WriteInt32(cfgStd, i * 4, 0);
+                        Marshal.WriteInt32(cfgStd, 0x04, 32);     // numVoices
+                        Marshal.WriteInt32(cfgStd, 0x08, 2);      // maxChannels
+                        Marshal.WriteInt32(cfgStd, 0x0C, 96000);  // maxSamplingRate
+                        Marshal.WriteInt32(cfgStd, 0x10, 0);      // streamingFlag = false
+                        Marshal.WriteInt32(cfgStd, 0x14, 1);      // soundRendererType = Asr (1)
+                        Marshal.WriteInt32(cfgStd, 0x2C, 1);      // minChannels
+                        stdVp = criAtomExVoicePool_AllocateStandardVoicePool(cfgStd, IntPtr.Zero, 0);
+                        Marshal.FreeHGlobal(cfgStd);
+                    }
+                    catch { }
+                    if (stdVp == IntPtr.Zero)
+                    {
+                        try { stdVp = criAtomExVoicePool_AllocateStandardVoicePool(IntPtr.Zero, IntPtr.Zero, 0); } catch { }
+                    }
                     try
                     {
                         IntPtr cfg = Marshal.AllocHGlobal(48);
@@ -259,7 +276,22 @@ namespace CriWareRuntime
                         Marshal.FreeHGlobal(cfg);
                     }
                     catch { }
-                    try { wavVp = criAtomExVoicePool_AllocateWaveVoicePool(IntPtr.Zero, IntPtr.Zero, 0); } catch { }
+                    try
+                    {
+                        IntPtr cfgWav = Marshal.AllocHGlobal(48);
+                        for (int i = 0; i < 12; i++) Marshal.WriteInt32(cfgWav, i * 4, 0);
+                        Marshal.WriteInt32(cfgWav, 0x04, 16);     // numVoices
+                        Marshal.WriteInt32(cfgWav, 0x08, 2);      // maxChannels
+                        Marshal.WriteInt32(cfgWav, 0x0C, 96000);  // maxSamplingRate
+                        Marshal.WriteInt32(cfgWav, 0x10, 1);      // soundRendererType = Asr (1)
+                        wavVp = criAtomExVoicePool_AllocateWaveVoicePool(cfgWav, IntPtr.Zero, 0);
+                        Marshal.FreeHGlobal(cfgWav);
+                    }
+                    catch { }
+                    if (wavVp == IntPtr.Zero)
+                    {
+                        try { wavVp = criAtomExVoicePool_AllocateWaveVoicePool(IntPtr.Zero, IntPtr.Zero, 0); } catch { }
+                    }
                     try { _default3dListener = criAtomEx3dListener_Create(IntPtr.Zero, IntPtr.Zero, 0); } catch { }
                     try { _default3dSource = criAtomEx3dSource_Create(IntPtr.Zero, IntPtr.Zero, 0); } catch { }
                     Debug.Log($"[CriWareImpl] VoicePools: std=0x{stdVp.ToInt64():X}, stream=0x{streamVp.ToInt64():X}, wave=0x{wavVp.ToInt64():X}, 3dL=0x{_default3dListener.ToInt64():X}, 3dS=0x{_default3dSource.ToInt64():X}");

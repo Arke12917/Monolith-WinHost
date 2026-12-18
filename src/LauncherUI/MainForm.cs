@@ -50,7 +50,8 @@ public sealed class MainForm : Form
         _rootDir = ResolveRepoRoot();
         _configPath = Path.Combine(_rootDir, "launcher_config.json");
 
-        Text = "Black Beacon PC — Installer & Launcher";
+        Text = "Monolith — Installer & Launcher";
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         ClientSize = new Size(780, 590);
         MinimumSize = new Size(720, 540);
         StartPosition = FormStartPosition.CenterScreen;

@@ -29,7 +29,14 @@ public static class BBBuild
         EditorSceneManager.SaveScene(scene, scenePath);
 
         PlayerSettings.companyName = "BBWin";
-        PlayerSettings.productName = "BBWinHost";
+        PlayerSettings.productName = "Monolith";
+        PlayerSettings.SplashScreen.show = false;
+        PlayerSettings.SplashScreen.showUnityLogo = false;
+        var iconTex = AssetDatabase.LoadAssetAtPath<Texture2D>("Assets/app_icon.png");
+        if (iconTex != null)
+        {
+            PlayerSettings.SetIconsForTargetGroup(BuildTargetGroup.Standalone, new[] { iconTex, iconTex, iconTex, iconTex, iconTex, iconTex, iconTex });
+        }
         PlayerSettings.SetScriptingBackend(BuildTargetGroup.Standalone, ScriptingImplementation.Mono2x);
         PlayerSettings.SetApiCompatibilityLevel(BuildTargetGroup.Standalone, ApiCompatibilityLevel.NET_4_6);
         PlayerSettings.SetUseDefaultGraphicsAPIs(BuildTarget.StandaloneWindows64, false);

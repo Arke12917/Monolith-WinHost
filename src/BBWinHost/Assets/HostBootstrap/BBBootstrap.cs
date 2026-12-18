@@ -12,6 +12,12 @@ namespace HostBootstrap
 {
     public static class BBBootstrap
     {
+        [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSplashScreen)]
+        private static void OnBeforeSplashScreen()
+        {
+            try { UnityEngine.Rendering.SplashScreen.Stop(UnityEngine.Rendering.SplashScreen.StopBehavior.StopImmediate); } catch { }
+        }
+
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         private static void OnAfterSceneLoad()
         {
@@ -52,6 +58,9 @@ namespace HostBootstrap
 
         [DllImport("user32.dll")]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll", EntryPoint = "SetWindowTextW", CharSet = CharSet.Unicode)]
+        private static extern bool SetWindowText(IntPtr hWnd, string lpString);
 
         private const int GWL_STYLE = -16;
         private const int GWL_EXSTYLE = -20;
@@ -1263,17 +1272,23 @@ local function _bb_guard_battle_setting(m)
     end
   end
 end
+local _BB_PROLOGUE_SCENES = { ['Sc00_01_final'] = true }
 _G._bb_is_prologue_active = function()
   local sname = ''
+  local uname = ''
   pcall(function()
     if SceneMgr and SceneMgr.get_cur_scene_name then
       sname = tostring(SceneMgr:get_cur_scene_name() or '')
     end
-    if sname == '' then
-      sname = tostring(CS.UnityEngine.SceneManagement.SceneManager.GetActiveScene().name or '')
-    end
+    uname = tostring(CS.UnityEngine.SceneManagement.SceneManager.GetActiveScene().name or '')
   end)
-  return sname ~= '' and string.find(sname, 'Sc00', 1, true) ~= nil
+  local active = (_BB_PROLOGUE_SCENES[sname] == true) or (_BB_PROLOGUE_SCENES[uname] == true)
+  local logKey = sname .. '|' .. uname
+  if logKey ~= '|' and _G._bb_last_prologue_scene ~= logKey then
+    _G._bb_last_prologue_scene = logKey
+    CS.UnityEngine.Debug.Log(string.format('[BBHost-Prologue] scene=%s unity=%s active=%s', sname, uname, tostring(active)))
+  end
+  return active
 end
 _G._bb_is_3d_view_active = function()
   if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) ~= 1 then return false end
@@ -2170,7 +2185,7 @@ local function _bb_patch_login_version_label(ui)
   if type(ui) == 'table' and ui.v_uicompents and ui.v_uicompents.EditionID_txt then
     local ok, t = pcall(function() return ui.v_uicompents.EditionID_txt.text end)
     if ok and type(t) == 'string' and string.find(t, 'GLAndroid', 1, true) then
-      ui.v_uicompents.EditionID_txt.text = string.gsub(t, 'GLAndroid', 'Windows.M8.2')
+      ui.v_uicompents.EditionID_txt.text = string.gsub(t, 'GLAndroid', 'v1.0-Pre-Release-1')
     end
   end
   for _, goname in ipairs({'EditionID_', 'EditionID'}) do
@@ -2178,7 +2193,7 @@ local function _bb_patch_login_version_label(ui)
     if go then
       local txt = go:GetComponent(typeof(CS.UnityEngine.UI.Text)) or go:GetComponent(typeof(CS.TMPro.TMP_Text))
       if txt and type(txt.text) == 'string' and string.find(txt.text, 'GLAndroid', 1, true) then
-        txt.text = string.gsub(txt.text, 'GLAndroid', 'Windows.M8.2')
+        txt.text = string.gsub(txt.text, 'GLAndroid', 'v1.0-Pre-Release-1')
       end
     end
   end
@@ -2591,7 +2606,7 @@ local function _bb_guard_level_end_diag(modname, m)
         return ret
       end
       log_le('SceneLogicRunner.on_func_npc_interact_end npc_id=' .. tostring(npc_id))
-      if is_story_npc and rid ~= nil then
+      if is_story_npc and rid == 101505 and npc_id == 101505 then
         if _G._bb_fired_story_npcs_rid ~= rid then
           _G._bb_fired_story_npcs_rid = rid
           _G._bb_fired_story_npcs = {}
@@ -2762,6 +2777,72 @@ local function _bb_guard_level_end_diag(modname, m)
   end
 end
 
+local function _bb_guard_climbing_tower(m)
+  if type(m) ~= 'table' or m._bb_guarded then return end
+  m._bb_guarded = true
+  if type(m.on_btn_start_click) == 'function' then
+    local orig = m.on_btn_start_click
+    m.on_btn_start_click = function(self, ...)
+      if not self or not self.v_select_item then
+        return
+      end
+      return orig(self, ...)
+    end
+  end
+end
+
+local function _bb_guard_functional_npc_mgr(m)
+  if type(m) ~= 'table' or m._bb_guarded then return end
+  m._bb_guarded = true
+  if type(m.show_collection_tip) == 'function' then
+    local orig = m.show_collection_tip
+    m.show_collection_tip = function(self, ...)
+      local ok, r1, r2 = pcall(orig, self, ...)
+      if not ok then
+        CS.UnityEngine.Debug.LogWarning('[BBHost-Guard] functional_npc_mgr.show_collection_tip suppressed: ' .. tostring(r1))
+        return
+      end
+      return r1, r2
+    end
+  end
+  local mt = getmetatable(m)
+  if type(mt) == 'table' and type(mt.__index) == 'table' then
+    _bb_guard_functional_npc_mgr(mt.__index)
+  end
+end
+
+local function _bb_guard_scene_tp_point(m)
+  if type(m) ~= 'table' or m._bb_guarded then return end
+  m._bb_guarded = true
+  if type(m.set_visible) == 'function' then
+    local orig = m.set_visible
+    m.set_visible = function(self, ...)
+      if not self or not self.v_game_obj then
+        return
+      end
+      return orig(self, ...)
+    end
+  end
+end
+
+local function _bb_guard_uiobject(m)
+  if type(m) ~= 'table' or m._bb_guarded then return end
+  m._bb_guarded = true
+  if type(m.give_back_auto_cache) == 'function' then
+    local orig = m.give_back_auto_cache
+    m.give_back_auto_cache = function(self, ...)
+      if not self or not self.v_auto_cache_list then
+        return
+      end
+      return orig(self, ...)
+    end
+  end
+  local mt = getmetatable(m)
+  if type(mt) == 'table' and type(mt.__index) == 'table' then
+    _bb_guard_uiobject(mt.__index)
+  end
+end
+
 _bb_guard_graphic_guide(package and package.loaded and package.loaded['uimodule.graphic_guide.graphic_guide_main'])
 _bb_guard_ui_finger_guide(package and package.loaded and package.loaded['uimodule.guide.ui_finger_guide'])
 _bb_guard_battle_setting(package and package.loaded and package.loaded['uimodule.battle_setting.battle_setting_main'])
@@ -2769,6 +2850,20 @@ _bb_guard_fight_ui(package and package.loaded and package.loaded['uimodule.fight
 _bb_guard_input_mgr(package and package.loaded and package.loaded['manager.input.input_mgr'])
 _bb_guard_battle_setting_mgr(package and package.loaded and package.loaded['gamelogic.battle_setting.battle_setting_mgr'])
 _bb_guard_login_ui(package and package.loaded and package.loaded['uimodule.login.login'])
+_bb_guard_climbing_tower(package and package.loaded and (package.loaded['uimodule.climbing_tower.ui_climbing_tower_main'] or package.loaded['uimodule/climbing_tower/ui_climbing_tower_main']))
+_bb_guard_functional_npc_mgr(package and package.loaded and (package.loaded['gamelogic.functional_npc.functional_npc_mgr'] or package.loaded['gamelogic/functional_npc/functional_npc_mgr']))
+_bb_guard_functional_npc_mgr(FunctionalNpcMgr or (Global and Global.functional_npc_mgr))
+_bb_guard_scene_tp_point(package and package.loaded and (package.loaded['manager.scene.scene_tp_point'] or package.loaded['manager/scene/scene_tp_point']))
+_bb_guard_uiobject(package and package.loaded and (package.loaded['ui.uiobject'] or package.loaded['ui/uiobject']))
+if package and type(package.loaded) == 'table' then
+  pcall(function()
+    for k, v in pairs(package.loaded) do
+      if type(v) == 'table' and type(rawget(v, 'give_back_auto_cache')) == 'function' then
+        _bb_guard_uiobject(v)
+      end
+    end
+  end)
+end
 _G._bb_trigger_fight_npc_interact = function()
   local fight_npc = nil
   local btn = nil
@@ -2924,6 +3019,7 @@ _G._bb_check_prologue_auto_interact = function()
     CS.UnityEngine.Debug.Log('[BBHost-Prologue] _bb_is_prologue_active()=true (3D View suppressed, prologue zoom enabled)')
   end
   if StoryMgr and StoryMgr.is_playing_full_screen_story and StoryMgr:is_playing_full_screen_story() then return end
+  if TimeLineSeqPlayer and TimeLineSeqPlayer.IS_PLAY_TIMELINE then return end
   local sl = SceneMgr and SceneMgr.get_scene_logic and SceneMgr:get_scene_logic()
   if not sl or type(sl.v_npc_contact) ~= 'table' or type(sl.v_func_npc_map) ~= 'table' then return end
   for uuid, contact in pairs(sl.v_npc_contact) do
@@ -2969,6 +3065,17 @@ if not _G._bb_req_guarded and _G.require then
       _bb_guard_battle_setting_mgr(res)
     elseif modname == 'uimodule.login.login' then
       _bb_guard_login_ui(res)
+    elseif modname == 'uimodule.climbing_tower.ui_climbing_tower_main' or modname == 'uimodule/climbing_tower/ui_climbing_tower_main' then
+      _bb_guard_climbing_tower(res)
+    elseif modname == 'gamelogic.functional_npc.functional_npc_mgr' or modname == 'gamelogic/functional_npc/functional_npc_mgr' then
+      _bb_guard_functional_npc_mgr(res)
+    elseif modname == 'manager.scene.scene_tp_point' or modname == 'manager/scene/scene_tp_point' then
+      _bb_guard_scene_tp_point(res)
+    elseif modname == 'ui.uiobject' or modname == 'ui/uiobject' then
+      _bb_guard_uiobject(res)
+    end
+    if type(res) == 'table' and type(rawget(res, 'give_back_auto_cache')) == 'function' then
+      _bb_guard_uiobject(res)
     end
     _bb_guard_level_end_diag(modname, res)
     return res
@@ -3032,7 +3139,7 @@ return doneGuide
                         }
                     }
                 }
-                catch { injectedEnv = null; }
+                catch (Exception ex) { injectedEnv = null; Debug.LogWarning("[BBHost] LuaGuard inject err: " + ex.Message); }
             }
         }
 
@@ -3153,6 +3260,7 @@ return ''
             int natW = Display.main.systemWidth;
             int natH = Display.main.systemHeight;
             IntPtr hwnd = GetGameHwnd();
+            if (hwnd != IntPtr.Zero) SetWindowText(hwnd, "Monolith");
             if (mode == 1)
             {
                 _pendingStyleFrames = 0;
@@ -3240,6 +3348,7 @@ return ''
             else
             {
                 IntPtr hwnd = GetGameHwnd();
+            if (hwnd != IntPtr.Zero) SetWindowText(hwnd, "Monolith");
                 bool sizeMismatch = (Screen.width != natW || (Screen.height != natH && Screen.height != natH + 1));
                 bool styleMismatch = false;
                 if (hwnd != IntPtr.Zero)

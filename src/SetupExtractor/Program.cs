@@ -30,7 +30,8 @@ public sealed class SetupForm : Form
 
     public SetupForm()
     {
-        Text = "Black Beacon PC — Installer & Updater";
+        Text = "Monolith — Installer & Updater";
+        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
         ClientSize = new Size(560, 250);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
@@ -41,7 +42,7 @@ public sealed class SetupForm : Form
 
         Controls.Add(new Label
         {
-            Text = "Black Beacon PC Host — Installer & Updater",
+            Text = "Monolith — Installer & Updater",
             Font = new Font("Segoe UI Semibold", 13f),
             Location = new Point(20, 16),
             AutoSize = true
@@ -294,7 +295,7 @@ public sealed class SetupForm : Form
     {
         try
         {
-            string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Black Beacon PC.lnk");
+            string lnk = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Monolith.lnk");
             string ps = $"$s=(New-Object -COM WScript.Shell).CreateShortcut('{lnk.Replace("'", "''")}');$s.TargetPath='{targetExe.Replace("'", "''")}';$s.WorkingDirectory='{workDir.Replace("'", "''")}';$s.Save()";
             Process.Start(new ProcessStartInfo("powershell", $"-NoProfile -WindowStyle Hidden -Command \"{ps}\"")
             {
