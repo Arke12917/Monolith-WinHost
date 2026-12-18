@@ -2325,7 +2325,17 @@ local function _bb_guard_level_end_diag(modname, m)
             if type(finish_cb) == 'function' then pcall(finish_cb) end
             return
           end
-          log_le(string.format('StoryMgr.on_start id=%s delayDestroy=%s settle=%s', tostring(story_id), tostring(is_delay_destroy), tostring(is_settle_story)))
+          if story_id == 1000007 and _G._bb_story_1000007_completed then
+            log_le('Suppressing repeat StoryMgr.on_start id=1000007 after completion')
+            if type(finish_cb) == 'function' then pcall(finish_cb) end
+            return
+          end
+          local src_s = ''
+          if _G._bb_last_story_started_id == story_id then
+            src_s = ' REPEAT src=' .. tostring(debug and debug.traceback and string.gsub(debug.traceback('', 2) or '', '\n', ' | ') or '')
+          end
+          _G._bb_last_story_started_id = story_id
+          log_le(string.format('StoryMgr.on_start id=%s delayDestroy=%s settle=%s%s', tostring(story_id), tostring(is_delay_destroy), tostring(is_settle_story), src_s))
           return orig_os(self, story_id, next_no_anim, is_delay_destroy, can_be_zero, no_skip_story, finish_cb, is_settle_story, ...)
         end
       end
@@ -2387,6 +2397,10 @@ local function _bb_guard_level_end_diag(modname, m)
           end)
         end
         local r = orig_oe(self, not_reset_bgm, ...)
+        if sid == 1000007 then
+          _G._bb_story_1000007_completed = true
+          log_le('Recorded StoryMgr.on_end completion id=1000007')
+        end
         if _G._bb_flush_pending_settle then pcall(_G._bb_flush_pending_settle) end
         return r
       end
@@ -2680,6 +2694,21 @@ local function _bb_guard_level_end_diag(modname, m)
         if ok_cat then return res_cat end
       end
     end
+    if rm_mod._response_interact_with_door then
+      local orig_rid = rm_mod._response_interact_with_door
+      rm_mod._response_interact_with_door = function(self, msg, ...)
+        pcall(function()
+          local is_in = type(msg) == 'table' and msg.mm_x
+          local tp_idx = type(msg) == 'table' and msg.mm_obj
+          local is_fe = self and ((self.is_fight_end and self:is_fight_end()) or (self.v_is_fight_end == true))
+          local cond = self and self.v_tower and self.v_tower.get_tp_condition and self.v_tower:get_tp_condition(self.v_room_num, tp_idx)
+          local cond_s = type(cond) == 'table' and table.concat(cond, ',') or tostring(cond)
+          CS.UnityEngine.Debug.Log(string.format('[BBHost-TPDiag] Room._response_interact_with_door room=%s rnum=%s tp_idx=%s is_in=%s is_fe=%s cond=[%s]',
+            tostring(self and self.v_room_id), tostring(self and self.v_room_num), tostring(tp_idx), tostring(is_in), tostring(is_fe), cond_s))
+        end)
+        return orig_rid(self, msg, ...)
+      end
+    end
   end
   local sr_mod = (modname == 'manager.scene.scene_rpc' and m) or (package and package.loaded and package.loaded['manager.scene.scene_rpc'])
   if type(sr_mod) == 'table' and not sr_mod._bb_led_sr then
@@ -2811,6 +2840,247 @@ local function _bb_guard_functional_npc_mgr(m)
   end
 end
 
+local function _bb_pack(...)
+  return { n = select('#', ...), ... }
+end
+
+local function _bb_unpack(values, first)
+  return (table.unpack or unpack)(values, first, values.n)
+end
+
+local function _bb_chapter_detail_state(ui, method)
+  local node24_cleared = 'unknown'
+  local current_node = 'unknown'
+  local current_room = 'unknown'
+  local node24_first_room = 'unknown'
+  local node24_last_room = 'unknown'
+  pcall(function()
+    if ChapterMgr and ChapterMgr.check_node_is_first_save_suc then
+      node24_cleared = tostring(ChapterMgr:check_node_is_first_save_suc(24))
+    end
+    if TowerMgr and TowerMgr.get_cur_node_id then
+      current_node = tostring(TowerMgr:get_cur_node_id())
+    end
+    local room = TowerMgr and TowerMgr.get_cur_room and TowerMgr:get_cur_room()
+    if room then current_room = tostring(room.v_room_id) end
+    local node_cfg = ShareRes and ShareRes.get_chapter_node_cfg and ShareRes.get_chapter_node_cfg(24)
+    if type(node_cfg) == 'table' then
+      node24_first_room = tostring(node_cfg.FirstRoomId)
+      node24_last_room = tostring(node_cfg.LastRoomId)
+    end
+  end)
+  CS.UnityEngine.Debug.LogWarning(string.format(
+    '[BBHost-Guard] ui_chapter_detail.%s refresh state: node24_cleared=%s node24_rooms=%s-%s current_node=%s current_room=%s room101401_in_cleared_node=%s',
+    tostring(method), node24_cleared, node24_first_room, node24_last_room,
+    current_node, current_room, tostring(node24_cleared == 'true' and node24_first_room == '101401' and node24_last_room == '101401')))
+end
+
+local function _bb_guard_nil_pairs(func, label)
+  if type(func) ~= 'function' or not debug or not debug.getupvalue then return false end
+  local original_pairs = pairs
+  local safe_pairs = function(value)
+    if value == nil then
+      CS.UnityEngine.Debug.LogWarning('[BBHost-Guard] ' .. tostring(label) .. ' skipped nil table iteration')
+      return function() return nil end, nil, nil
+    end
+    return original_pairs(value)
+  end
+  local installed = false
+  if debug.upvaluejoin and debug.setupvalue then
+    for i = 1, 100 do
+      local name = debug.getupvalue(func, i)
+      if name == nil then break end
+      if name == '_ENV' then
+        local _, env = debug.getupvalue(func, i)
+        if type(env) == 'table' then
+          local scoped_env = setmetatable({ pairs = safe_pairs }, { __index = env, __newindex = env })
+          local function env_holder() return _ENV end
+          if debug.setupvalue(env_holder, 1, scoped_env) then
+            debug.upvaluejoin(func, i, env_holder, 1)
+            installed = true
+          end
+        end
+        break
+      end
+    end
+  end
+  if not installed and setfenv and getfenv then
+    local env = getfenv(func)
+    if type(env) == 'table' then
+      local scoped_env = setmetatable({ pairs = safe_pairs }, { __index = env, __newindex = env })
+      setfenv(func, scoped_env)
+      installed = true
+    end
+  end
+  return installed
+end
+
+local function _bb_chapter_area_ids(ui)
+  local ids = {}
+  if type(ui) == 'table' then
+    for key, value in pairs(ui) do
+      if string.find(string.lower(tostring(key)), 'area', 1, true) and type(value) == 'table' then
+        for id in pairs(value) do
+          if type(id) == 'number' then table.insert(ids, tostring(id)) end
+        end
+      end
+    end
+  end
+  table.sort(ids)
+  return #ids > 0 and table.concat(ids, ',') or '<not exposed on UI>'
+end
+
+local function _bb_guard_chapter_detail_ui(m)
+  if type(m) ~= 'table' or m._bb_chapter_detail_guarded then return end
+  m._bb_chapter_detail_guarded = true
+  if type(m.clear_group_item) == 'function' then
+    if not _bb_guard_nil_pairs(m.clear_group_item, 'ui_chapter_detail.clear_group_item') then
+      local orig_clear = m.clear_group_item
+      m.clear_group_item = function(self, ...)
+        local result = _bb_pack(pcall(orig_clear, self, ...))
+        if result[1] then return _bb_unpack(result, 2) end
+        local err = tostring(result[2])
+        if not string.find(err, 'for iterator', 1, true) or not string.find(err, 'nil', 1, true) then
+          error(result[2], 0)
+        end
+        _bb_chapter_detail_state(self, 'clear_group_item')
+        CS.UnityEngine.Debug.LogWarning('[BBHost-Guard] ui_chapter_detail.clear_group_item skipped nil table iteration')
+      end
+    end
+  end
+  if type(m.refresh) == 'function' then
+    local orig_refresh = m.refresh
+    m.refresh = function(self, ...)
+      _bb_chapter_detail_state(self, 'refresh')
+      return orig_refresh(self, ...)
+    end
+  end
+  if type(m.move_to_target_area_point) == 'function' then
+    local orig_move = m.move_to_target_area_point
+    m.move_to_target_area_point = function(self, ...)
+      local requested = {}
+      for i = 1, select('#', ...) do
+        local value = select(i, ...)
+        if type(value) == 'number' then table.insert(requested, tostring(value)) end
+      end
+      if table.concat(requested, ',') ~= '' then
+        CS.UnityEngine.Debug.Log(string.format(
+          '[BBHost-Guard] ui_chapter_detail.move_to_target_area_point lookup requested=%s configured_areas=%s',
+          table.concat(requested, ','), _bb_chapter_area_ids(self)))
+      end
+      local result = _bb_pack(pcall(orig_move, self, ...))
+      if result[1] then
+        return _bb_unpack(result, 2)
+      end
+      local err = tostring(result[2])
+      if not string.find(err, '获取目标区域失败', 1, true) then error(result[2], 0) end
+      CS.UnityEngine.Debug.LogWarning(string.format(
+        '[BBHost-Guard] ui_chapter_detail.move_to_target_area_point skipped missing area/point: requested=%s available=%s',
+        table.concat(requested, ','), _bb_chapter_area_ids(self)))
+      return false
+    end
+  end
+  local area_methods = {}
+  for name, fn in pairs(m) do
+    local method_name = string.lower(tostring(name))
+    if type(fn) == 'function' and name ~= 'move_to_target_area_point'
+       and (string.find(method_name, 'area', 1, true) or string.find(method_name, 'point', 1, true))
+       and (string.find(method_name, 'target', 1, true) or string.find(method_name, 'focus', 1, true) or string.find(method_name, 'move', 1, true)) then
+      table.insert(area_methods, name)
+    end
+  end
+  for _, name in ipairs(area_methods) do
+    local method_name_capture = name
+    local orig = m[name]
+    m[name] = function(self, ...)
+      local requested = {}
+      for i = 1, select('#', ...) do
+        local value = select(i, ...)
+        if type(value) == 'number' then table.insert(requested, tostring(value)) end
+      end
+      if string.find(table.concat(requested, ','), '16', 1, true)
+         or string.find(table.concat(requested, ','), '17', 1, true) then
+        CS.UnityEngine.Debug.Log(string.format(
+          '[BBHost-Guard] ui_chapter_detail.%s lookup requested=%s configured_areas=%s',
+          tostring(method_name_capture), table.concat(requested, ','), _bb_chapter_area_ids(self)))
+      end
+      local result = _bb_pack(pcall(orig, self, ...))
+      if result[1] then return _bb_unpack(result, 2) end
+      if not string.find(tostring(result[2]), '获取目标区域失败', 1, true) then error(result[2], 0) end
+      CS.UnityEngine.Debug.LogWarning(string.format(
+        '[BBHost-Guard] ui_chapter_detail.%s skipped missing area/point: requested=%s configured_areas=%s',
+        tostring(method_name_capture), table.concat(requested, ','), _bb_chapter_area_ids(self)))
+      return false
+    end
+  end
+end
+
+local function _bb_guard_chapter_detail_info(m)
+  if type(m) ~= 'table' or m._bb_chapter_detail_info_guarded then return end
+  m._bb_chapter_detail_info_guarded = true
+  local function guard_missing_area(method_name)
+    local orig = m[method_name]
+    if type(orig) ~= 'function' then return end
+    m[method_name] = function(self, ...)
+      local result = _bb_pack(pcall(orig, self, ...))
+      if result[1] then
+        return _bb_unpack(result, 2)
+      end
+      local err = tostring(result[2])
+      if not string.find(err, '获取目标区域失败', 1, true) then error(result[2], 0) end
+      local requested = {}
+      for i = 1, select('#', ...) do
+        local value = select(i, ...)
+        if type(value) == 'number' then table.insert(requested, tostring(value)) end
+      end
+      CS.UnityEngine.Debug.LogWarning(string.format(
+        '[BBHost-Guard] ui_chapter_detail_info.%s skipped missing area/point: requested=%s source=%s',
+        method_name, table.concat(requested, ','),
+        tostring(debug and debug.traceback and string.gsub(debug.traceback('', 2) or '', '[\r\n]+', ' | ') or '<unavailable>')))
+      return false
+    end
+  end
+  guard_missing_area('try_move_to_target_area_point')
+  guard_missing_area('_click_next_btn')
+end
+
+local function _bb_guard_scene_logic_npc(m)
+  if type(m) ~= 'table' or m._bb_scene_logic_npc_guarded then return end
+  m._bb_scene_logic_npc_guarded = true
+  for name, fn in pairs(m) do
+    local lower_name = string.lower(tostring(name))
+    local covers_read_functional_npc = false
+    if type(fn) == 'function' and debug and debug.getinfo then
+      local info = debug.getinfo(fn, 'S')
+      local source = info and string.lower(tostring(info.source)) or ''
+      covers_read_functional_npc = string.find(source, 'scene_logic.lua', 1, true) ~= nil
+        and type(info.linedefined) == 'number' and type(info.lastlinedefined) == 'number'
+        and info.linedefined <= 1018 and info.lastlinedefined >= 1018
+    end
+    if type(fn) == 'function' and (string.find(lower_name, 'functional_npc', 1, true) or covers_read_functional_npc) then
+      local method_name_capture = name
+      local orig = fn
+      m[name] = function(...)
+        for i = 1, select('#', ...) do
+          local npc_id = select(i, ...)
+          if type(npc_id) == 'number' and npc_id < 0 and npc_id % 1 == 0 then
+            local source = debug and debug.traceback and string.gsub(debug.traceback('', 2) or '', '[\r\n]+', ' | ') or '<unavailable>'
+            CS.UnityEngine.Debug.LogWarning(string.format(
+              '[BBHost-Guard] SceneLogic.%s skipped invalid functional_npc npc_id=%s source=%s',
+              tostring(method_name_capture), tostring(npc_id), tostring(source)))
+            return nil
+          end
+        end
+        return orig(...)
+      end
+    end
+  end
+  local mt = getmetatable(m)
+  if type(mt) == 'table' and type(mt.__index) == 'table' then
+    _bb_guard_scene_logic_npc(mt.__index)
+  end
+end
+
 local function _bb_guard_scene_tp_point(m)
   if type(m) ~= 'table' or m._bb_guarded then return end
   m._bb_guarded = true
@@ -2821,6 +3091,22 @@ local function _bb_guard_scene_tp_point(m)
         return
       end
       return orig(self, ...)
+    end
+  end
+  if type(m._trigger_door) == 'function' then
+    local orig_td = m._trigger_door
+    m._trigger_door = function(self, is_in, ...)
+      local do_log = (self and self._bb_last_td_in ~= is_in)
+      if do_log then
+        self._bb_last_td_in = is_in
+        CS.UnityEngine.Debug.Log(string.format('[BBHost-TPDiag] SceneTpPoint._trigger_door BEFORE idx=%s is_in=%s locked=%s open=%s last=%s',
+          tostring(self.v_index), tostring(is_in), tostring(self.v_is_locked), tostring(self.v_is_open), tostring(self.v_last_state)))
+      end
+      local ok_td, err_td = pcall(orig_td, self, is_in, ...)
+      if do_log then
+        CS.UnityEngine.Debug.Log(string.format('[BBHost-TPDiag] SceneTpPoint._trigger_door AFTER idx=%s ok=%s err=%s after_last=%s',
+          tostring(self and self.v_index), tostring(ok_td), tostring(err_td), tostring(self and self.v_last_state)))
+      end
     end
   end
 end
@@ -2853,6 +3139,9 @@ _bb_guard_login_ui(package and package.loaded and package.loaded['uimodule.login
 _bb_guard_climbing_tower(package and package.loaded and (package.loaded['uimodule.climbing_tower.ui_climbing_tower_main'] or package.loaded['uimodule/climbing_tower/ui_climbing_tower_main']))
 _bb_guard_functional_npc_mgr(package and package.loaded and (package.loaded['gamelogic.functional_npc.functional_npc_mgr'] or package.loaded['gamelogic/functional_npc/functional_npc_mgr']))
 _bb_guard_functional_npc_mgr(FunctionalNpcMgr or (Global and Global.functional_npc_mgr))
+_bb_guard_chapter_detail_ui(package and package.loaded and (package.loaded['uimodule.chapter.chapter_detail.ui_chapter_detail'] or package.loaded['uimodule/chapter/chapter_detail/ui_chapter_detail']))
+_bb_guard_chapter_detail_info(package and package.loaded and (package.loaded['uimodule.chapter.chapter_detail.ui_chapter_detail_info'] or package.loaded['uimodule/chapter/chapter_detail/ui_chapter_detail_info']))
+_bb_guard_scene_logic_npc(package and package.loaded and (package.loaded['manager.scene.scene_logic'] or package.loaded['manager/scene/scene_logic']))
 _bb_guard_scene_tp_point(package and package.loaded and (package.loaded['manager.scene.scene_tp_point'] or package.loaded['manager/scene/scene_tp_point']))
 _bb_guard_uiobject(package and package.loaded and (package.loaded['ui.uiobject'] or package.loaded['ui/uiobject']))
 if package and type(package.loaded) == 'table' then
@@ -3069,6 +3358,10 @@ if not _G._bb_req_guarded and _G.require then
       _bb_guard_climbing_tower(res)
     elseif modname == 'gamelogic.functional_npc.functional_npc_mgr' or modname == 'gamelogic/functional_npc/functional_npc_mgr' then
       _bb_guard_functional_npc_mgr(res)
+    elseif modname == 'uimodule.chapter.chapter_detail.ui_chapter_detail' or modname == 'uimodule/chapter/chapter_detail/ui_chapter_detail' then
+      _bb_guard_chapter_detail_ui(res)
+    elseif modname == 'uimodule.chapter.chapter_detail.ui_chapter_detail_info' or modname == 'uimodule/chapter/chapter_detail/ui_chapter_detail_info' then
+      _bb_guard_chapter_detail_info(res)
     elseif modname == 'manager.scene.scene_tp_point' or modname == 'manager/scene/scene_tp_point' then
       _bb_guard_scene_tp_point(res)
     elseif modname == 'ui.uiobject' or modname == 'ui/uiobject' then
@@ -3076,6 +3369,9 @@ if not _G._bb_req_guarded and _G.require then
     end
     if type(res) == 'table' and type(rawget(res, 'give_back_auto_cache')) == 'function' then
       _bb_guard_uiobject(res)
+    end
+    if modname == 'manager.scene.scene_logic' or modname == 'manager/scene/scene_logic' then
+      _bb_guard_scene_logic_npc(res)
     end
     _bb_guard_level_end_diag(modname, res)
     return res
