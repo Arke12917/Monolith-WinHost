@@ -1579,6 +1579,7 @@ public sealed class MainForm : Form
             return;
         }
 
+        UpdateService.EnsureGameScriptingAssemblies(outDir);
         string logPath = Path.Combine(outDir, "player.log");
         string args = debug
             ? $"-force-gles -bb-debug -logFile \"{logPath}\""

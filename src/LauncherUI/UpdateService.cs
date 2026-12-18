@@ -4,7 +4,9 @@ using System.IO;
 using System.IO.Compression;
 using System.Net.Http;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -222,8 +224,11 @@ internal static class UpdateService
                 if (!destGame.StartsWith(gameDirFull, StringComparison.OrdinalIgnoreCase))
                     continue; // Zip Slip guard
 
-                Directory.CreateDirectory(Path.GetDirectoryName(destGame)!);
-                entry.ExtractToFile(destGame, overwrite: true);
+                if (!(IsGamePatchedMetadata(rel) && File.Exists(destGame)))
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(destGame)!);
+                    entry.ExtractToFile(destGame, overwrite: true);
+                }
 
                 if (updateRuntimeToo)
                 {
@@ -241,6 +246,7 @@ internal static class UpdateService
             if (applied == 0)
                 throw new InvalidDataException("Patch archive contained no valid runtime files.");
 
+            EnsureGameScriptingAssemblies(gameDir);
             WriteLocalVersionState(hostRootDir, gameDir, newVersion, GetCurrentLauncherVersion());
             TryDelete(zipPath);
         }, ct);
@@ -352,6 +358,68 @@ internal static class UpdateService
             idx++;
         }
         return idx >= 2 ? $"{v:0.00} {units[idx]}" : $"{v:0.0} {units[idx]}";
+    }
+
+    public static void EnsureGameScriptingAssemblies(string gameDir)
+    {
+        try
+        {
+            string dataDir = Path.Combine(gameDir, "BBWinHost_Data");
+            string saPath = Path.Combine(dataDir, "ScriptingAssemblies.json");
+            string managedDir = Path.Combine(dataDir, "Managed");
+            if (!File.Exists(saPath) || !Directory.Exists(managedDir)) return;
+
+            var root = JsonNode.Parse(File.ReadAllText(saPath))?.AsObject();
+            if (root == null) return;
+            var names = root["names"]?.AsArray();
+            var types = root["types"]?.AsArray();
+            if (names == null || types == null) return;
+
+            var existing = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var n in names)
+            {
+                string? s = n?.GetValue<string>();
+                if (!string.IsNullOrEmpty(s)) existing.Add(s);
+            }
+
+            string[] gameAssemblies =
+            {
+                "AstarPathfindingProject.dll", "NaughtyAttributes.Core.dll", "UnityLogsViewer.dll",
+                "Hairibar.NaughtyExtensions.dll", "GameUpdate.dll", "Hairibar.EngineExtensions.dll",
+                "Hairibar.Ragdoll.Core.dll", "Hairibar.Ragdoll.Animation.dll", "BakeryRuntimeAssembly.dll",
+                "spine-unity.dll", "Assembly-CSharp.dll", "CriWareImpl.dll", "HostBootstrap.dll",
+                "Cinemachine.dll", "DOTween.dll", "DOTween.Modules.dll", "Newtonsoft.Json.dll",
+                "LitJson.dll", "UniRx.Async.dll", "AOTMain.dll", "Pathfinding.Ionic.Zip.Reduced.dll",
+                "Unpacker.dll", "HiveSDKv4.dll", "XIGNCode3.dll", "GooglePlayGamesUtil.dll"
+            };
+
+            int added = 0;
+            foreach (string fn in gameAssemblies)
+            {
+                if (existing.Contains(fn)) continue;
+                if (!File.Exists(Path.Combine(managedDir, fn))) continue;
+
+                names.Add(fn);
+                types.Add(16);
+                existing.Add(fn);
+                added++;
+            }
+
+            if (added > 0)
+            {
+                File.WriteAllText(saPath, root.ToJsonString(new JsonSerializerOptions { WriteIndented = false }), new UTF8Encoding(false));
+            }
+        }
+        catch { }
+    }
+
+    private static bool IsGamePatchedMetadata(string rel)
+    {
+        string low = rel.ToLowerInvariant().Replace('/', '\\');
+        return low.EndsWith("\\scriptingassemblies.json") ||
+               low.Equals("scriptingassemblies.json") ||
+               low.EndsWith("\\globalgamemanagers") ||
+               low.Equals("globalgamemanagers");
     }
 
     private static bool IsProtectedPath(string rel)
