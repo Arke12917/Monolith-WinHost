@@ -1,4 +1,4 @@
-# Monolith — Black Beacon PC Host
+# Monolith — Black Beacon PC Host - BETA
 
 Native Windows x64 Unity host, patcher, and auto-updating launcher for **Black Beacon (Cerulean Eternity)** — runs directly on Windows without any Android emulator.
 
