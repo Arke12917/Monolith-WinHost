@@ -1,5 +1,5 @@
-# Monolith — Black Beacon PC Host - BETA
-
+# Monolith - Black Beacon PC Host
+### BETA TEST PHASE - You will experience game bugs. This version is not reccomended for casual players.
 Native Windows x64 Unity host, patcher, and auto-updating launcher for **Black Beacon (Cerulean Eternity)** — runs directly on Windows without any Android emulator.
 
 > **Testing Phase:** This project is still in an active testing phase, so expect bugs and rough edges. If you run into any issues, please report them on the [GitHub Issues](https://github.com/KoDPlayz/Monolith-WinHost/issues) page (include a screenshot and your `player.log` if possible).
