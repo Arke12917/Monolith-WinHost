@@ -37,6 +37,10 @@ internal static class UpdateService
         return client;
     }
 
+    public static bool WasJustUpdatedLauncher { get; } = Array.Exists(
+        Environment.GetCommandLineArgs(),
+        a => string.Equals(a, "--updated-launcher", StringComparison.OrdinalIgnoreCase));
+
     public static string GetCurrentLauncherVersion()
     {
         var ver = typeof(UpdateService).Assembly.GetName().Version;
@@ -276,7 +280,7 @@ internal static class UpdateService
             "  copy /Y \"%SRC%\" \"%DST%\" >NUL\r\n" +
             "  del /F /Q \"%SRC%\" >NUL 2>&1\r\n" +
             ")\r\n" +
-            "start \"\" \"%DST%\"\r\n" +
+            "start \"\" \"%DST%\" --updated-launcher\r\n" +
             "(goto) 2>nul & del /F /Q \"%~f0\"\r\n";
 
         File.WriteAllText(scriptPath, script);

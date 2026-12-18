@@ -1,14 +1,16 @@
-# Black Beacon PC Host
+# Monolith — Black Beacon PC Host
 
-Native Windows x64 Unity `2021.3.29f1` host, patcher, and launcher for **Black Beacon (Cerulean Eternity)** — runs directly on Windows without any Android emulator.
+Native Windows x64 Unity `2021.3.29f1` host, patcher, and auto-updating launcher for **Black Beacon (Cerulean Eternity)** — runs directly on Windows without any Android emulator.
 
-> **Disclaimer:** This repository and its releases contain **zero** game assets, APK/game DLLs, or proprietary CRIWARE binaries. You must supply your own game files during installation.
+> **Disclaimer:** This repository and its releases contain **zero** game assets, APK/game DLLs, or proprietary CRIWARE binaries. You must supply your own game files during initial setup.
+
+> **GPU Compatibility Notice:** **AMD GPUs and AMD iGPUs are NOT supported for now.** The Windows host currently requires an **NVIDIA GPU** (AMD's Windows OpenGL drivers do not expose the OpenGL ES 3 context required by the build and fail at `InitializeEngineGraphics`).
 
 ---
 
 ## Prerequisites
 
-1. **Windows 10 / 11 (x64)**
+1. **Windows 10 / 11 (x64)** with an **NVIDIA GPU** *(AMD GPUs/iGPUs are not supported for now)*
 2. **Cerulean Eternity v1.0.0** — download the patched APK and game data from:
    **https://github.com/Arke12917/Cerulean-Eternity/releases/tag/v1.0.0**
 3. **Windows x64 CRIWARE DLLs** *(optional — required for audio and `.usm` video)*:
@@ -22,14 +24,19 @@ Native Windows x64 Unity `2021.3.29f1` host, patcher, and launcher for **Black B
 ## How to Install on PC
 
 1. Download **`BlackBeacon_PC_Setup.exe`** from the **Releases** page and run it.
-2. Choose an installation folder (defaults to `%LocalAppData%\BlackBeaconPC`), click **Install & Launch** (or **Update & Launch** if updating an existing install — your `Game\` folder and settings are preserved).
-3. In **`BlackBeaconLauncher.exe`**, select:
+2. Choose an installation folder (defaults to `%LocalAppData%\BlackBeaconPC`) and click **Install & Launch**.
+3. In **`BlackBeaconLauncher.exe`**, open the **SETUP** tab and select:
    - **Patched APK:** Your Cerulean Eternity `.apk`
    - **Game Data Folder:** Your Cerulean Eternity game data folder (`.ab` bundles, `.acf`/`.acb`/`.awb`/`.usm`)
    - **CRIWARE Win64 Folder:** Folder containing `cri_ware_unity.dll` and `cri_mana_vpx.dll` *(green indicator confirms both are found)*
    - **Target Install Directory:** Where to build the playable PC client (defaults to `.\Game`)
 4. Click **Install / Update** and wait for patching and AssetBundle repacking to complete.
-5. Click **Launch Game** (or **Launch Debug (FPS)** to enable the `F3` telemetry overlay).
+5. Switch to the **HOME** tab and click **PLAY** (or enable **Debug Overlay** in **SETTINGS** for the `F3` FPS/telemetry HUD).
+
+### Automatic Updates
+After initial setup, **`BlackBeaconLauncher.exe`** automatically checks GitHub Releases on startup:
+- **Runtime / Game Host Updates:** Downloads and applies `BlackBeacon_Patch.zip` directly over your `runtime/` and `Game/` folders while preserving your `StreamingAssets/`, saves, logs, and patched Unity metadata (`ScriptingAssemblies.json`, `globalgamemanagers`).
+- **Launcher Updates:** Downloads `BlackBeaconLauncher.exe` with SHA-256 verification and swaps itself cleanly on restart.
 
 ---
 
@@ -49,10 +56,11 @@ Native Windows x64 Unity `2021.3.29f1` host, patcher, and launcher for **Black B
   - Full `CriAtom` BGM, SFX, and voice playback via Windows x64 `cri_ware_unity.dll`.
   - `.usm` VP9 video decoding (`cri_mana_vpx.dll`) and `@SFA` ADX/HCA cutscene audio playback.
 - **Debug Telemetry Overlay (`-bb-debug`):**
-  - Launch with **Launch Debug (FPS)** and press `F3` to toggle an on-screen HUD showing FPS, frame time (`ms`), resolution/display mode, 3D View zoom/sensitivity, and Mono memory usage.
-- **Standalone Installer, Updater & Launcher:**
-  - Single-file `BlackBeacon_PC_Setup.exe` with bundled Python `3.12.8` and self-contained `.NET 9` tools.
-  - `BlackBeaconLauncher.exe` with live log streaming, **Check Deps**, **Export Log**, and structured install error diagnostics.
+  - Enable **Debug Overlay** in launcher **SETTINGS** and press `F3` in-game to toggle an on-screen HUD showing FPS, frame time (`ms`), resolution/display mode, 3D View zoom/sensitivity, and Mono memory usage.
+- **Auto-Updating Launcher (`BlackBeaconLauncher.exe`):**
+  - **HOME** view with Current vs. Latest version status, release notes, and one-click update/play actions.
+  - **SETUP** view with live log streaming, **Check Deps**, **Export Log**, and structured install error diagnostics.
+  - **SETTINGS** view with Auto-update, Close-on-launch, and Debug toggles plus **Repair** and **Open Folder** actions.
 
 ---
 
@@ -64,10 +72,12 @@ Native Windows x64 Unity `2021.3.29f1` host, patcher, and launcher for **Black B
    - Stages the clean `BBWinHost.exe` runtime into the target `Game\` folder.
    - Extracts `global-metadata.dat` and `libil2cpp.so` from the APK and runs `Il2CppDumper` to generate managed `DummyDll/` assemblies, plus extracts hot-update DLLs from the game's bundles.
    - Runs **`WinPatcher`** (`src/WinPatcher/`) to rewrite Android-only calls, `DOTween` compatibility overloads, and certificate handling in the managed DLLs.
-   - Runs **`CriWarePatcher`** (`src/CriWarePatcher/`) to wire `CriWare.dll` into our **`CriWareImpl.dll`** (`src/CriWareImpl/`) bridge for native Windows `cri_ware_unity.dll` audio and `cri_mana_vpx.dll` `.usm` video.
-   - Repacks AssetBundles from Android to `StandaloneWindows64` (`scripts/bulk_repack_win64.py`), stages media files, and migrates `TagManager` and rendering settings into `globalgamemanagers`.
+   - Runs **`CriWarePatcher`** (`src/CriWarePatcher/`) to wire `CriWare.dll` into **`CriWareImpl.dll`** (`src/CriWareImpl/`) for native Windows `cri_ware_unity.dll` audio and `cri_mana_vpx.dll` `.usm` video.
+   - Repacks AssetBundles from Android to `StandaloneWindows64` (`scripts/bulk_repack_win64.py`), stages media files, registers game assemblies in `ScriptingAssemblies.json` (`scripts/inject_managed.py`), and migrates `TagManager` and Linear rendering settings into `globalgamemanagers`.
 3. **Runtime Host (`src/BBWinHost/Assets/HostBootstrap/BBBootstrap.cs`):**
    At launch, `HostBootstrap.dll` initializes `CriWareImpl`, mounts the staged `update_version_md5` and AssetBundles, boots `GameUpdate` / `Assembly-CSharp` and `xlua.dll`, and injects the PC camera, input, HUD, and settings integrations into the Lua runtime.
+4. **Release & Auto-Updater (`src/LauncherUI/UpdateService.cs` & `scripts/build_release_patch.ps1`):**
+   Fetches `manifest.json` from GitHub Releases (`releases/latest/download/manifest.json`), verifies SHA-256 hashes, applies `BlackBeacon_Patch.zip` runtime updates safely without overwriting `StreamingAssets/` or patched metadata, and self-updates `BlackBeaconLauncher.exe` when a newer launcher version is published.
 
 ---
 
@@ -75,4 +85,4 @@ Native Windows x64 Unity `2021.3.29f1` host, patcher, and launcher for **Black B
 
 - `src/` — Source code for `BBWinHost` (`BBBootstrap.cs`), `CriWareImpl`, `CriWarePatcher`, `WinPatcher`, `LauncherUI`, `SetupExtractor`, `PathfindingZipShim`, and `xLua` Windows C shims
 - `runtime/` — Clean Unity `2021.3.29f1` host player (`BBWinHost.exe`, `xlua.dll`, Unity engine/BCL DLLs, `HostBootstrap.dll`, `CriWareImpl.dll`)
-- `scripts/` — `install.py`, `bulk_repack_win64.py`, `inject_managed.py`, `migrate_tagmanager.py`, `sync_rendering_settings.py`, `build_standalone_installer.ps1`, `audit_public.py`
+- `scripts/` — `install.py`, `bulk_repack_win64.py`, `inject_managed.py`, `migrate_tagmanager.py`, `sync_rendering_settings.py`, `build_standalone_installer.ps1`, `build_release_patch.ps1`, `audit_public.py`

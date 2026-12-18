@@ -1041,6 +1041,14 @@ public sealed class MainForm : Form
 
         if (res.LauncherUpdateAvailable && res.Manifest.Launcher != null)
         {
+            if (allowAutoTrigger && UpdateService.WasJustUpdatedLauncher)
+            {
+                SetHomeStatus(
+                    $"Launcher update loop prevented (still v{_launcherVersion} vs v{res.Manifest.Launcher.Version})",
+                    "Self-update just restarted, but the binary version did not advance. Click UPDATE LAUNCHER to retry or re-download from GitHub Releases.",
+                    0);
+                return;
+            }
             SetHomeStatus(
                 $"Launcher update available (v{_launcherVersion} \u2192 v{res.Manifest.Launcher.Version})",
                 "Launcher will update itself and restart automatically.",

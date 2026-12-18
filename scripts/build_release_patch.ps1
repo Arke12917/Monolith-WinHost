@@ -38,12 +38,18 @@ Remove-Item $PatchTmp -Recurse -Force
 
 $LauncherOut = Join-Path $Dist "_launcher_pub"
 if (Test-Path $LauncherOut) { Remove-Item $LauncherOut -Recurse -Force }
-dotnet publish (Join-Path $RepoRoot "src\LauncherUI\LauncherUI.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -p:Version=$LauncherVersion -o $LauncherOut
+dotnet publish (Join-Path $RepoRoot "src\LauncherUI\LauncherUI.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -p:Version=$LauncherVersion -p:AssemblyVersion="$LauncherVersion.0" -p:FileVersion="$LauncherVersion.0" -o $LauncherOut
 if ($LASTEXITCODE -ne 0) { throw "LauncherUI publish failed!" }
 
 $LauncherExe = Join-Path $Dist "BlackBeaconLauncher.exe"
 Copy-Item (Join-Path $LauncherOut "BlackBeaconLauncher.exe") $LauncherExe -Force
 Remove-Item $LauncherOut -Recurse -Force
+
+$ActualLauncherVer = (Get-Item $LauncherExe).VersionInfo.FileVersion
+Write-Host "Published BlackBeaconLauncher.exe FileVersion=$ActualLauncherVer"
+if ([string]::IsNullOrWhiteSpace($ActualLauncherVer) -or -not $ActualLauncherVer.StartsWith("$LauncherVersion.")) {
+    throw "BlackBeaconLauncher.exe FileVersion mismatch! Expected '$LauncherVersion.*', got '$ActualLauncherVer'"
+}
 
 Write-Host "[4/4] Generating dist\manifest.json..."
 $PatchHash = (Get-FileHash -Path $PatchZip -Algorithm SHA256).Hash.ToLowerInvariant()
