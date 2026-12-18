@@ -1,10 +1,10 @@
 # Monolith — Black Beacon PC Host
 
-Native Windows x64 Unity `2021.3.29f1` host, patcher, and auto-updating launcher for **Black Beacon (Cerulean Eternity)** — runs directly on Windows without any Android emulator.
+Native Windows x64 Unity host, patcher, and auto-updating launcher for **Black Beacon (Cerulean Eternity)** — runs directly on Windows without any Android emulator.
 
 > **Disclaimer:** This repository and its releases contain **zero** game assets, APK/game DLLs, or proprietary CRIWARE binaries. You must supply your own game files during initial setup.
 
-> **GPU Compatibility Notice:** **AMD GPUs and AMD iGPUs are NOT supported for now.** The Windows host currently requires an **NVIDIA GPU** (AMD's Windows OpenGL drivers do not expose the OpenGL ES 3 context required by the build and fail at `InitializeEngineGraphics`).
+> **GPU Compatibility Notice:** **AMD GPUs and AMD iGPUs are NOT supported for now.** The Windows host currently requires an **NVIDIA GPU** (AMD's Windows OpenGL drivers do not expose the OpenGL ES 3 context required by the build and fail at `InitializeEngineGraphics`). Support for AMD GPUs will be added in a future update.
 
 ---
 
