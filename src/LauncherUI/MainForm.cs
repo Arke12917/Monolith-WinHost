@@ -1,9 +1,14 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -11,62 +16,164 @@ namespace BlackBeaconLauncher;
 
 public sealed class MainForm : Form
 {
+    private const int WmNclButtonDown = 0xA1;
+    private const int HtCaption = 0x2;
+
+    [DllImport("user32.dll")]
+    private static extern bool ReleaseCapture();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+    private enum PrimaryActionMode
+    {
+        Play,
+        UpdateGame,
+        UpdateLauncher,
+        SetupGame,
+        Busy,
+        RetryUpdate
+    }
+
+    private readonly string _rootDir;
+    private readonly string _configPath;
+    private readonly string _launcherVersion;
+
+    private LauncherConfig _config = new();
+    private LocalVersionState _localState = new();
+    private RemoteManifest? _latestManifest;
+    private UpdateCheckResult? _lastCheck;
+    private Image? _customBanner;
+
+    private bool _isBusy;
+    private bool _isInstalling;
+    private PrimaryActionMode _actionMode = PrimaryActionMode.Play;
+    private CancellationTokenSource? _updateCts;
+
+    // Top bar
+    private readonly Panel _topBar = new();
+    private readonly NavTabButton _tabHome = new();
+    private readonly NavTabButton _tabSetup = new();
+    private readonly NavTabButton _tabSettings = new();
+    private readonly WindowGlyphButton _btnMin = new();
+    private readonly WindowGlyphButton _btnClose = new();
+
+    // Views
+    private readonly Panel _viewHost = new();
+    private readonly Panel _homeView = new();
+    private readonly Panel _setupView = new();
+    private readonly Panel _settingsView = new();
+
+    // Home view controls
+    private readonly Label _homeGameCurrent = new();
+    private readonly Label _homeGameLatest = new();
+    private readonly Label _homeLauncherCurrent = new();
+    private readonly Label _homeLauncherLatest = new();
+    private readonly Label _homeNotes = new();
+    private readonly Label _homeStatus = new();
+    private readonly Label _homeMeta = new();
+    private readonly HairlineProgressBar _homeProgress = new();
+    private readonly FlatActionButton _primaryBtn = new();
+    private readonly FlatActionButton _secondaryPlayBtn = new();
+    private readonly LinkLabel _checkNowLink = new();
+    private readonly LinkLabel _releasesLink = new();
+
+    // Setup view controls (full original installer)
     private readonly TextBox _apkBox = new();
     private readonly TextBox _cdnBox = new();
     private readonly TextBox _criBox = new();
     private readonly TextBox _outBox = new();
     private readonly Label _criStatus = new();
-    private readonly Button _installBtn = new();
-    private readonly Button _launchBtn = new();
-    private readonly Button _launchDebugBtn = new();
-    private readonly Button _depsBtn = new();
-    private readonly Button _exportLogBtn = new();
-    private readonly ProgressBar _progress = new();
+    private readonly FlatActionButton _installBtn = new();
+    private readonly FlatActionButton _depsBtn = new();
+    private readonly FlatActionButton _exportLogBtn = new();
+    private readonly HairlineProgressBar _setupProgress = new();
     private readonly TextBox _logBox = new();
-    private readonly Button[] _browseBtns = new Button[4];
+    private readonly FlatActionButton[] _browseBtns = new FlatActionButton[4];
 
-    private bool _isRunning;
-    private readonly string _rootDir;
-    private readonly string _configPath;
-
-    private static readonly Color BgDark = Color.FromArgb(20, 22, 29);
-    private static readonly Color BgCard = Color.FromArgb(30, 34, 45);
-    private static readonly Color FgText = Color.FromArgb(236, 240, 248);
-    private static readonly Color FgMuted = Color.FromArgb(156, 166, 184);
-    private static readonly Color AccentBlue = Color.FromArgb(74, 140, 255);
-    private static readonly Color GreenOk = Color.FromArgb(76, 217, 123);
-    private static readonly Color RedWarn = Color.FromArgb(255, 92, 108);
-
-    private sealed class LauncherConfig
-    {
-        public string ApkPath { get; set; } = "";
-        public string CdnPath { get; set; } = "";
-        public string CriwarePath { get; set; } = "";
-        public string OutPath { get; set; } = "";
-    }
+    // Settings view controls
+    private readonly CheckBox _chkAutoUpdate = new();
+    private readonly CheckBox _chkCloseOnLaunch = new();
+    private readonly CheckBox _chkDebugLaunch = new();
+    private readonly FlatActionButton _btnRepair = new();
+    private readonly FlatActionButton _btnCheckSettings = new();
+    private readonly FlatActionButton _btnOpenGameDir = new();
+    private readonly FlatActionButton _btnOpenLogsDir = new();
+    private readonly FlatActionButton _btnOpenReleases = new();
 
     public MainForm()
     {
         _rootDir = ResolveRepoRoot();
         _configPath = Path.Combine(_rootDir, "launcher_config.json");
+        _launcherVersion = UpdateService.GetCurrentLauncherVersion();
 
-        Text = "Monolith — Installer & Launcher";
+        Text = "Black Beacon — Monolith Launcher";
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
-        ClientSize = new Size(780, 590);
-        MinimumSize = new Size(720, 540);
+
+        FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.CenterScreen;
-        BackColor = BgDark;
-        ForeColor = FgText;
-        Font = new Font("Segoe UI", 9.5f);
+        ClientSize = new Size(1080, 640);
+        MinimumSize = new Size(920, 560);
+        BackColor = Theme.BgBase;
+        ForeColor = Theme.TextPrimary;
+        Font = Theme.UI(9.5f);
+        DoubleBuffered = true;
 
-        BuildUi();
         LoadConfig();
-        UpdateCriwareStatus();
-        UpdateLaunchButtons();
+        _localState = UpdateService.ReadLocalVersionState(_rootDir, GetGameDir(), _config.InstalledGameVersion);
+        TryLoadCustomBanner();
 
-        Shown += (_, _) => CheckDependencies(showPopupAlways: false);
-        FormClosing += (_, _) => SaveConfig();
+        BuildTopBar();
+        BuildHomeView();
+        BuildSetupView();
+        BuildSettingsView();
+
+        _viewHost.Size = new Size(1080, 598);
+        _viewHost.Dock = DockStyle.Fill;
+        _viewHost.BackColor = Theme.BgBase;
+        _viewHost.Controls.Add(_homeView);
+        _viewHost.Controls.Add(_setupView);
+        _viewHost.Controls.Add(_settingsView);
+
+        Controls.Add(_viewHost);
+        Controls.Add(_topBar);
+
+        SwitchTab(0);
+        ApplyConfigToControls();
+        UpdateCriwareStatus();
+        RefreshVersionLabels();
+        UpdateActionState();
+
+        Shown += async (_, _) =>
+        {
+            CheckDependencies(showPopupAlways: false);
+            await CheckUpdatesAsync(allowAutoTrigger: true);
+        };
+
+        FormClosing += (_, _) =>
+        {
+            try { _updateCts?.Cancel(); } catch { }
+            _customBanner?.Dispose();
+            SaveConfig();
+        };
     }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        using var pen = new Pen(Theme.Border, 1f);
+        e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+    }
+
+    private string GetGameDir()
+    {
+        string raw = string.IsNullOrWhiteSpace(_outBox.Text) ? _config.OutPath : _outBox.Text.Trim();
+        if (string.IsNullOrWhiteSpace(raw))
+            return Path.Combine(_rootDir, "Game");
+        return raw;
+    }
+
+    private bool IsGameInstalled() => File.Exists(Path.Combine(GetGameDir(), "BBWinHost.exe"));
 
     private static string ResolveRepoRoot()
     {
@@ -82,82 +189,492 @@ public sealed class MainForm : Form
         return baseDir;
     }
 
-    private void BuildUi()
+    private void TryLoadCustomBanner()
     {
+        foreach (string name in new[] { "banner.png", "bg.png", "bg.jpg", "banner.jpg" })
+        {
+            string p = Path.Combine(_rootDir, name);
+            if (!File.Exists(p)) continue;
+            try
+            {
+                using var fs = new FileStream(p, FileMode.Open, FileAccess.Read, FileShare.Read);
+                _customBanner = Image.FromStream(fs);
+                return;
+            }
+            catch { }
+        }
+    }
+
+    private void EnableDrag(Control c)
+    {
+        c.MouseDown += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            ReleaseCapture();
+            SendMessage(Handle, WmNclButtonDown, new IntPtr(HtCaption), IntPtr.Zero);
+        };
+    }
+
+    private void BuildTopBar()
+    {
+        _topBar.Dock = DockStyle.Top;
+        _topBar.Height = 42;
+        _topBar.BackColor = Theme.BgBase;
+        _topBar.Padding = new Padding(16, 0, 0, 0);
+        _topBar.Paint += (_, e) =>
+        {
+            using var line = new Pen(Theme.Border, 1f);
+            e.Graphics.DrawLine(line, 0, _topBar.Height - 1, _topBar.Width, _topBar.Height - 1);
+        };
+
+        var iconBox = new PictureBox
+        {
+            Size = new Size(18, 18),
+            Location = new Point(16, 12),
+            SizeMode = PictureBoxSizeMode.Zoom,
+            Image = Icon?.ToBitmap()
+        };
+        var brand = new Label
+        {
+            Text = "BLACK BEACON",
+            Font = Theme.UI(9f, FontStyle.Bold),
+            ForeColor = Theme.TextPrimary,
+            Location = new Point(42, 13),
+            AutoSize = true
+        };
+        var tag = new Label
+        {
+            Text = "PC HOST",
+            Font = Theme.UI(7.5f, FontStyle.Bold),
+            ForeColor = Theme.Accent,
+            Location = new Point(146, 15),
+            AutoSize = true
+        };
+
+        _tabHome.Text = "HOME";
+        _tabHome.Location = new Point(250, 0);
+        _tabHome.Click += (_, _) => SwitchTab(0);
+
+        _tabSetup.Text = "SETUP";
+        _tabSetup.Location = new Point(342, 0);
+        _tabSetup.Click += (_, _) => SwitchTab(1);
+
+        _tabSettings.Text = "SETTINGS";
+        _tabSettings.Location = new Point(434, 0);
+        _tabSettings.Click += (_, _) => SwitchTab(2);
+
+        _btnClose.Text = "\u00D7";
+        _btnClose.IsDanger = true;
+        _btnClose.Dock = DockStyle.Right;
+        _btnClose.Click += (_, _) => Close();
+
+        _btnMin.Text = "\u2014";
+        _btnMin.Dock = DockStyle.Right;
+        _btnMin.Click += (_, _) => WindowState = FormWindowState.Minimized;
+
+        _topBar.Controls.Add(iconBox);
+        _topBar.Controls.Add(brand);
+        _topBar.Controls.Add(tag);
+        _topBar.Controls.Add(_tabHome);
+        _topBar.Controls.Add(_tabSetup);
+        _topBar.Controls.Add(_tabSettings);
+        _topBar.Controls.Add(_btnMin);
+        _topBar.Controls.Add(_btnClose);
+
+        EnableDrag(_topBar);
+        EnableDrag(brand);
+        EnableDrag(tag);
+        EnableDrag(iconBox);
+    }
+
+    private void SwitchTab(int index)
+    {
+        _homeView.Visible = index == 0;
+        _setupView.Visible = index == 1;
+        _settingsView.Visible = index == 2;
+
+        _tabHome.Active = index == 0;
+        _tabSetup.Active = index == 1;
+        _tabSettings.Active = index == 2;
+
+        if (index == 0)
+        {
+            RefreshVersionLabels();
+            UpdateActionState();
+        }
+    }
+
+    private void BuildHomeView()
+    {
+        _homeView.Size = new Size(1080, 598);
+        _homeView.Dock = DockStyle.Fill;
+        _homeView.BackColor = Theme.BgBase;
+
+        var stage = new Panel
+        {
+            Dock = DockStyle.Fill,
+            BackColor = Theme.BgBase
+        };
+        stage.Paint += PaintHomeStage;
+
+        // Editorial left stack
+        var eyebrow = new Label
+        {
+            Text = "MONOLITH  \u00B7  WINHOST",
+            Font = Theme.UI(8.25f, FontStyle.Bold),
+            ForeColor = Theme.Accent,
+            BackColor = Color.Transparent,
+            Location = new Point(56, 76),
+            AutoSize = true
+        };
+
         var title = new Label
         {
-            Text = "Black Beacon — Native Windows Host",
-            Font = new Font("Segoe UI Semibold", 14f),
-            ForeColor = FgText,
-            Location = new Point(22, 16),
+            Text = "Black Beacon",
+            Font = Theme.UI(36f, FontStyle.Bold),
+            ForeColor = Theme.TextPrimary,
+            BackColor = Color.Transparent,
+            Location = new Point(50, 98),
             AutoSize = true
         };
+
         var subtitle = new Label
         {
-            Text = "Configure Cerulean Eternity files, run the Win64 patcher, or launch the installed client.",
-            ForeColor = FgMuted,
-            Location = new Point(24, 44),
+            Text = "Native Windows x64 client  \u00B7  OpenGL ES 3  \u00B7  Automatic patch delivery",
+            Font = Theme.UI(10.5f),
+            ForeColor = Theme.TextSecondary,
+            BackColor = Color.Transparent,
+            Location = new Point(56, 166),
             AutoSize = true
         };
-        Controls.Add(title);
-        Controls.Add(subtitle);
 
-        int y = 78;
-        AddPathRow(0, "Patched .apk File", _apkBox, y, isFile: true);
+        // Compact matte version card
+        var versionCard = new Panel
+        {
+            Location = new Point(56, 224),
+            Size = new Size(470, 118),
+            BackColor = Color.FromArgb(228, 21, 23, 28)
+        };
+        versionCard.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border, 1f);
+            e.Graphics.DrawRectangle(pen, 0, 0, versionCard.Width - 1, versionCard.Height - 1);
+            e.Graphics.DrawLine(pen, 18, 60, versionCard.Width - 18, 60);
+        };
+
+        var hdrGame = new Label
+        {
+            Text = "GAME CLIENT",
+            Font = Theme.UI(7.75f, FontStyle.Bold),
+            ForeColor = Theme.TextDim,
+            Location = new Point(18, 12),
+            AutoSize = true
+        };
+        _checkNowLink.Text = "Check now";
+        _checkNowLink.Font = Theme.UI(8.25f);
+        _checkNowLink.LinkColor = Theme.Accent;
+        _checkNowLink.ActiveLinkColor = Theme.AccentHover;
+        _checkNowLink.VisitedLinkColor = Theme.Accent;
+        _checkNowLink.LinkBehavior = LinkBehavior.HoverUnderline;
+        _checkNowLink.Location = new Point(386, 11);
+        _checkNowLink.AutoSize = true;
+        _checkNowLink.LinkClicked += async (_, _) =>
+        {
+            if (!_isBusy && !_isInstalling)
+                await CheckUpdatesAsync(allowAutoTrigger: false);
+        };
+
+        _homeGameCurrent.Location = new Point(18, 32);
+        _homeGameCurrent.AutoSize = true;
+        _homeGameCurrent.Font = Theme.UI(9.75f, FontStyle.Bold);
+        _homeGameCurrent.ForeColor = Theme.TextPrimary;
+
+        _homeGameLatest.Location = new Point(216, 32);
+        _homeGameLatest.AutoSize = true;
+        _homeGameLatest.Font = Theme.UI(9.75f);
+        _homeGameLatest.ForeColor = Theme.TextSecondary;
+
+        var hdrLauncher = new Label
+        {
+            Text = "LAUNCHER",
+            Font = Theme.UI(7.75f, FontStyle.Bold),
+            ForeColor = Theme.TextDim,
+            Location = new Point(18, 70),
+            AutoSize = true
+        };
+        _homeLauncherCurrent.Location = new Point(18, 89);
+        _homeLauncherCurrent.AutoSize = true;
+        _homeLauncherCurrent.Font = Theme.UI(9.5f, FontStyle.Bold);
+        _homeLauncherCurrent.ForeColor = Theme.TextPrimary;
+
+        _homeLauncherLatest.Location = new Point(216, 89);
+        _homeLauncherLatest.AutoSize = true;
+        _homeLauncherLatest.Font = Theme.UI(9.5f);
+        _homeLauncherLatest.ForeColor = Theme.TextSecondary;
+
+        versionCard.Controls.Add(hdrGame);
+        versionCard.Controls.Add(_checkNowLink);
+        versionCard.Controls.Add(_homeGameCurrent);
+        versionCard.Controls.Add(_homeGameLatest);
+        versionCard.Controls.Add(hdrLauncher);
+        versionCard.Controls.Add(_homeLauncherCurrent);
+        versionCard.Controls.Add(_homeLauncherLatest);
+
+        // Concise release notes block
+        var notesHeader = new Label
+        {
+            Text = "LATEST RELEASE NOTES",
+            Font = Theme.UI(7.75f, FontStyle.Bold),
+            ForeColor = Theme.TextDim,
+            BackColor = Color.Transparent,
+            Location = new Point(56, 366),
+            AutoSize = true
+        };
+
+        _homeNotes.Text = "Checking GitHub Releases for updates...";
+        _homeNotes.Font = Theme.UI(9.25f);
+        _homeNotes.ForeColor = Theme.TextSecondary;
+        _homeNotes.BackColor = Color.Transparent;
+        _homeNotes.Location = new Point(56, 388);
+        _homeNotes.Size = new Size(470, 56);
+
+        _releasesLink.Text = "Open releases page \u2197";
+        _releasesLink.Font = Theme.UI(8.5f);
+        _releasesLink.LinkColor = Theme.TextSecondary;
+        _releasesLink.ActiveLinkColor = Theme.Accent;
+        _releasesLink.VisitedLinkColor = Theme.TextSecondary;
+        _releasesLink.LinkBehavior = LinkBehavior.HoverUnderline;
+        _releasesLink.BackColor = Color.Transparent;
+        _releasesLink.Location = new Point(56, 448);
+        _releasesLink.AutoSize = true;
+        _releasesLink.LinkClicked += (_, _) => OpenUrl(UpdateService.ReleasesUrl);
+
+        stage.Controls.Add(eyebrow);
+        stage.Controls.Add(title);
+        stage.Controls.Add(subtitle);
+        stage.Controls.Add(versionCard);
+        stage.Controls.Add(notesHeader);
+        stage.Controls.Add(_homeNotes);
+        stage.Controls.Add(_releasesLink);
+
+        // Bottom docked action rail
+        var rail = new Panel
+        {
+            Dock = DockStyle.Bottom,
+            Size = new Size(1080, 100),
+            BackColor = Theme.BgSurface
+        };
+        rail.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border, 1f);
+            e.Graphics.DrawLine(pen, 0, 0, rail.Width, 0);
+        };
+
+        _homeStatus.Text = "Initializing...";
+        _homeStatus.Font = Theme.UI(9.5f, FontStyle.Bold);
+        _homeStatus.ForeColor = Theme.TextPrimary;
+        _homeStatus.Location = new Point(56, 26);
+        _homeStatus.AutoSize = true;
+
+        _homeMeta.Text = $"Repo: {UpdateService.RepoSlug}";
+        _homeMeta.Font = Theme.UI(8.5f);
+        _homeMeta.ForeColor = Theme.TextSecondary;
+        _homeMeta.Location = new Point(56, 48);
+        _homeMeta.Size = new Size(610, 18);
+        _homeMeta.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+
+        _homeProgress.Location = new Point(56, 72);
+        _homeProgress.Size = new Size(610, 3);
+        _homeProgress.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+
+        _secondaryPlayBtn.Text = "DEBUG (F3)";
+        _secondaryPlayBtn.IsPrimary = false;
+        _secondaryPlayBtn.Font = Theme.UI(8.75f, FontStyle.Bold);
+        _secondaryPlayBtn.Size = new Size(116, 46);
+        _secondaryPlayBtn.Location = new Point(rail.Width - 386, 27);
+        _secondaryPlayBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _secondaryPlayBtn.Click += (_, _) => LaunchGame(debug: true);
+
+        _primaryBtn.Text = "PLAY";
+        _primaryBtn.IsPrimary = true;
+        _primaryBtn.Size = new Size(206, 46);
+        _primaryBtn.Location = new Point(rail.Width - 256, 27);
+        _primaryBtn.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        _primaryBtn.Click += async (_, _) => await HandlePrimaryActionAsync();
+
+        rail.Controls.Add(_homeStatus);
+        rail.Controls.Add(_homeMeta);
+        rail.Controls.Add(_homeProgress);
+        rail.Controls.Add(_secondaryPlayBtn);
+        rail.Controls.Add(_primaryBtn);
+
+        _homeView.Controls.Add(stage);
+        _homeView.Controls.Add(rail);
+    }
+
+    private void PaintHomeStage(object? sender, PaintEventArgs e)
+    {
+        if (sender is not Control c) return;
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        if (_customBanner != null)
+        {
+            // Cover-fit custom banner image
+            float scale = Math.Max((float)c.Width / _customBanner.Width, (float)c.Height / _customBanner.Height);
+            int w = (int)(_customBanner.Width * scale);
+            int h = (int)(_customBanner.Height * scale);
+            int x = (c.Width - w) / 2;
+            int y = (c.Height - h) / 2;
+            g.DrawImage(_customBanner, x, y, w, h);
+
+            // Editorial dark scrim from left/bottom so text remains crisp
+            using var leftScrim = new LinearGradientBrush(
+                new Rectangle(0, 0, (int)(c.Width * 0.72f), c.Height),
+                Color.FromArgb(245, 14, 15, 18),
+                Color.FromArgb(30, 14, 15, 18),
+                LinearGradientMode.Horizontal);
+            g.FillRectangle(leftScrim, 0, 0, (int)(c.Width * 0.72f), c.Height);
+
+            using var bottomScrim = new LinearGradientBrush(
+                new Rectangle(0, (int)(c.Height * 0.55f), c.Width, (int)(c.Height * 0.45f) + 1),
+                Color.FromArgb(0, 14, 15, 18),
+                Color.FromArgb(230, 14, 15, 18),
+                LinearGradientMode.Vertical);
+            g.FillRectangle(bottomScrim, 0, (int)(c.Height * 0.55f), c.Width, (int)(c.Height * 0.45f) + 1);
+            return;
+        }
+
+        // Restrained geometric Monolith motif (no neon glow, pure dark architectural lines)
+        using (var grad = new LinearGradientBrush(
+                   c.ClientRectangle,
+                   Color.FromArgb(14, 15, 18),
+                   Color.FromArgb(22, 24, 30),
+                   LinearGradientMode.ForwardDiagonal))
+        {
+            g.FillRectangle(grad, c.ClientRectangle);
+        }
+
+        float cx = c.Width * 0.78f;
+        float cy = c.Height * 0.48f;
+
+        using (var ringPen = new Pen(Color.FromArgb(26, 200, 169, 106), 1f))
+        {
+            foreach (float r in new[] { 120f, 190f, 270f, 360f })
+                g.DrawEllipse(ringPen, cx - r, cy - r, r * 2, r * 2);
+        }
+
+        using (var gridPen = new Pen(Color.FromArgb(18, 236, 232, 225), 1f))
+        {
+            g.DrawLine(gridPen, cx, 0, cx, c.Height);
+            g.DrawLine(gridPen, cx - 360, cy, c.Width, cy);
+        }
+
+        // Subtle diamond / monolith silhouette on the right
+        var pts = new[]
+        {
+            new PointF(cx, cy - 150),
+            new PointF(cx + 88, cy),
+            new PointF(cx, cy + 150),
+            new PointF(cx - 88, cy)
+        };
+        using (var fill = new SolidBrush(Color.FromArgb(18, 200, 169, 106)))
+            g.FillPolygon(fill, pts);
+        using (var edge = new Pen(Color.FromArgb(72, 200, 169, 106), 1.25f))
+            g.DrawPolygon(edge, pts);
+    }
+
+    private void BuildSetupView()
+    {
+        _setupView.Size = new Size(1080, 598);
+        _setupView.Dock = DockStyle.Fill;
+        _setupView.BackColor = Theme.BgBase;
+        _setupView.Padding = new Padding(36, 24, 36, 24);
+
+        var title = new Label
+        {
+            Text = "Initial Setup & Installer",
+            Font = Theme.UI(16f, FontStyle.Bold),
+            ForeColor = Theme.TextPrimary,
+            Location = new Point(36, 22),
+            AutoSize = true
+        };
+        var sub = new Label
+        {
+            Text = "Configure your Cerulean Eternity files and run the native Win64 patcher.",
+            ForeColor = Theme.TextSecondary,
+            Location = new Point(36, 52),
+            AutoSize = true
+        };
+        _setupView.Controls.Add(title);
+        _setupView.Controls.Add(sub);
+
+        int y = 88;
+        AddPathRow(0, "PATCHED .APK FILE", _apkBox, y, isFile: true);
         y += 56;
-        AddPathRow(1, "Patched Game Data / CDN Folder", _cdnBox, y, isFile: false);
+        AddPathRow(1, "PATCHED GAME DATA / CDN FOLDER", _cdnBox, y, isFile: false);
         y += 56;
-        AddPathRow(2, "CRIWARE Win64 Folder (cri_ware_unity.dll & cri_mana_vpx.dll)", _criBox, y, isFile: false);
-        _criStatus.Location = new Point(24, y + 48);
+        AddPathRow(2, "CRIWARE WIN64 FOLDER (cri_ware_unity.dll & cri_mana_vpx.dll)", _criBox, y, isFile: false);
+
+        _criStatus.Location = new Point(36, y + 48);
         _criStatus.AutoSize = true;
-        _criStatus.Font = new Font("Segoe UI", 8.5f);
-        Controls.Add(_criStatus);
+        _criStatus.Font = Theme.UI(8.5f);
+        _setupView.Controls.Add(_criStatus);
+
         y += 72;
-        AddPathRow(3, "Target Install Directory", _outBox, y, isFile: false);
-        _outBox.TextChanged += (_, _) => UpdateLaunchButtons();
+        AddPathRow(3, "TARGET INSTALL DIRECTORY", _outBox, y, isFile: false);
+        _outBox.TextChanged += (_, _) =>
+        {
+            _config.OutPath = _outBox.Text.Trim();
+            RefreshVersionLabels();
+            UpdateActionState();
+        };
         _criBox.TextChanged += (_, _) => UpdateCriwareStatus();
 
-        y += 64;
-        ConfigureButton(_installBtn, "Install / Update", AccentBlue, new Point(24, y), 145);
+        y += 66;
+        _installBtn.Text = "INSTALL / UPDATE";
+        _installBtn.IsPrimary = true;
+        _installBtn.Size = new Size(180, 36);
+        _installBtn.Location = new Point(36, y);
+        _installBtn.Font = Theme.UI(9f, FontStyle.Bold);
         _installBtn.Click += async (_, _) => await RunInstallAsync();
 
-        ConfigureButton(_launchBtn, "Launch Game", Color.FromArgb(46, 160, 95), new Point(179, y), 130);
-        _launchBtn.Click += (_, _) => LaunchGame(debug: false);
-
-        ConfigureButton(_launchDebugBtn, "Launch Debug (FPS)", Color.FromArgb(58, 66, 86), new Point(319, y), 150);
-        _launchDebugBtn.Click += (_, _) => LaunchGame(debug: true);
-
-        ConfigureButton(_depsBtn, "Check Deps", Color.FromArgb(58, 66, 86), new Point(479, y), 115);
+        _depsBtn.Text = "CHECK DEPS";
+        _depsBtn.IsPrimary = false;
+        _depsBtn.Size = new Size(124, 36);
+        _depsBtn.Location = new Point(226, y);
+        _depsBtn.Font = Theme.UI(8.75f, FontStyle.Bold);
         _depsBtn.Click += (_, _) => CheckDependencies(showPopupAlways: true);
 
-        ConfigureButton(_exportLogBtn, "Export Log", Color.FromArgb(58, 66, 86), new Point(604, y), 115);
+        _exportLogBtn.Text = "EXPORT LOG";
+        _exportLogBtn.IsPrimary = false;
+        _exportLogBtn.Size = new Size(124, 36);
+        _exportLogBtn.Location = new Point(360, y);
+        _exportLogBtn.Font = Theme.UI(8.75f, FontStyle.Bold);
         _exportLogBtn.Click += (_, _) => ExportLog();
 
-        Controls.Add(_installBtn);
-        Controls.Add(_launchBtn);
-        Controls.Add(_launchDebugBtn);
-        Controls.Add(_depsBtn);
-        Controls.Add(_exportLogBtn);
+        _setupView.Controls.Add(_installBtn);
+        _setupView.Controls.Add(_depsBtn);
+        _setupView.Controls.Add(_exportLogBtn);
 
-        y += 46;
-        _progress.Location = new Point(24, y);
-        _progress.Size = new Size(732, 14);
-        _progress.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        _progress.Style = ProgressBarStyle.Continuous;
-        Controls.Add(_progress);
+        y += 48;
+        _setupProgress.Location = new Point(36, y);
+        _setupProgress.Size = new Size(_setupView.ClientSize.Width - 72, 3);
+        _setupProgress.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        _setupView.Controls.Add(_setupProgress);
 
-        y += 24;
-        _logBox.Location = new Point(24, y);
-        _logBox.Size = new Size(732, ClientSize.Height - y - 18);
+        y += 14;
+        _logBox.Location = new Point(36, y);
+        _logBox.Size = new Size(_setupView.ClientSize.Width - 72, _setupView.ClientSize.Height - y - 24);
         _logBox.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
         _logBox.Multiline = true;
         _logBox.ReadOnly = true;
         _logBox.ScrollBars = ScrollBars.Vertical;
-        _logBox.BackColor = Color.FromArgb(14, 16, 21);
-        _logBox.ForeColor = Color.FromArgb(214, 222, 235);
+        _logBox.BackColor = Theme.BgInput;
+        _logBox.ForeColor = Color.FromArgb(204, 210, 222);
         _logBox.BorderStyle = BorderStyle.FixedSingle;
-        _logBox.Font = new Font("Consolas", 9f);
-        Controls.Add(_logBox);
+        _logBox.Font = Theme.Mono(8.75f);
+        _setupView.Controls.Add(_logBox);
     }
 
     private void AddPathRow(int idx, string labelText, TextBox box, int y, bool isFile)
@@ -165,29 +682,29 @@ public sealed class MainForm : Form
         var lbl = new Label
         {
             Text = labelText,
-            ForeColor = FgMuted,
-            Location = new Point(24, y),
+            ForeColor = Theme.TextDim,
+            Font = Theme.UI(7.75f, FontStyle.Bold),
+            Location = new Point(36, y),
             AutoSize = true
         };
-        box.Location = new Point(24, y + 20);
-        box.Size = new Size(636, 25);
-        box.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        box.BackColor = BgCard;
-        box.ForeColor = FgText;
-        box.BorderStyle = BorderStyle.FixedSingle;
 
-        var btn = new Button
+        box.Location = new Point(36, y + 18);
+        box.Size = new Size(_setupView.ClientSize.Width - 174, 26);
+        box.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
+        box.BackColor = Theme.BgInput;
+        box.ForeColor = Theme.TextPrimary;
+        box.BorderStyle = BorderStyle.FixedSingle;
+        box.Font = Theme.UI(9.25f);
+
+        var btn = new FlatActionButton
         {
-            Text = "Browse...",
-            Location = new Point(668, y + 19),
-            Size = new Size(88, 26),
-            Anchor = AnchorStyles.Top | AnchorStyles.Right,
-            FlatStyle = FlatStyle.Flat,
-            BackColor = BgCard,
-            ForeColor = FgText,
-            Cursor = Cursors.Hand
+            Text = "BROWSE",
+            IsPrimary = false,
+            Font = Theme.UI(8f, FontStyle.Bold),
+            Size = new Size(94, 25),
+            Location = new Point(_setupView.ClientSize.Width - 130, y + 18),
+            Anchor = AnchorStyles.Top | AnchorStyles.Right
         };
-        btn.FlatAppearance.BorderColor = Color.FromArgb(56, 64, 84);
         btn.Click += (_, _) =>
         {
             if (isFile)
@@ -213,22 +730,493 @@ public sealed class MainForm : Form
         };
 
         _browseBtns[idx] = btn;
-        Controls.Add(lbl);
-        Controls.Add(box);
-        Controls.Add(btn);
+        _setupView.Controls.Add(lbl);
+        _setupView.Controls.Add(box);
+        _setupView.Controls.Add(btn);
     }
 
-    private static void ConfigureButton(Button b, string text, Color bg, Point loc, int width)
+    private void BuildSettingsView()
     {
-        b.Text = text;
-        b.Location = loc;
-        b.Size = new Size(width, 34);
-        b.FlatStyle = FlatStyle.Flat;
-        b.BackColor = bg;
-        b.ForeColor = Color.White;
-        b.Font = new Font("Segoe UI Semibold", 9.5f);
-        b.FlatAppearance.BorderSize = 0;
-        b.Cursor = Cursors.Hand;
+        _settingsView.Size = new Size(1080, 598);
+        _settingsView.Dock = DockStyle.Fill;
+        _settingsView.BackColor = Theme.BgBase;
+
+        var title = new Label
+        {
+            Text = "Settings & Maintenance",
+            Font = Theme.UI(16f, FontStyle.Bold),
+            ForeColor = Theme.TextPrimary,
+            Location = new Point(44, 34),
+            AutoSize = true
+        };
+        var sub = new Label
+        {
+            Text = "Control update behavior, runtime verification, and quick folders.",
+            ForeColor = Theme.TextSecondary,
+            Location = new Point(44, 66),
+            AutoSize = true
+        };
+
+        var cardPrefs = new Panel
+        {
+            Location = new Point(44, 110),
+            Size = new Size(560, 148),
+            BackColor = Theme.BgSurface
+        };
+        cardPrefs.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border, 1f);
+            e.Graphics.DrawRectangle(pen, 0, 0, cardPrefs.Width - 1, cardPrefs.Height - 1);
+        };
+
+        var lblPrefs = new Label
+        {
+            Text = "UPDATES & LAUNCH",
+            Font = Theme.UI(7.75f, FontStyle.Bold),
+            ForeColor = Theme.TextDim,
+            Location = new Point(22, 16),
+            AutoSize = true
+        };
+
+        StyleCheckbox(_chkAutoUpdate, "Automatically download & apply game updates on launch", 22, 44);
+        _chkAutoUpdate.CheckedChanged += (_, _) => { _config.AutoUpdateGame = _chkAutoUpdate.Checked; SaveConfig(); };
+
+        StyleCheckbox(_chkCloseOnLaunch, "Close launcher after starting Black Beacon", 22, 76);
+        _chkCloseOnLaunch.CheckedChanged += (_, _) => { _config.CloseOnLaunch = _chkCloseOnLaunch.Checked; SaveConfig(); };
+
+        StyleCheckbox(_chkDebugLaunch, "Default PLAY button to Debug mode (enables F3 overlay)", 22, 108);
+        _chkDebugLaunch.CheckedChanged += (_, _) => { _config.LaunchDebug = _chkDebugLaunch.Checked; SaveConfig(); };
+
+        cardPrefs.Controls.Add(lblPrefs);
+        cardPrefs.Controls.Add(_chkAutoUpdate);
+        cardPrefs.Controls.Add(_chkCloseOnLaunch);
+        cardPrefs.Controls.Add(_chkDebugLaunch);
+
+        var cardTools = new Panel
+        {
+            Location = new Point(44, 282),
+            Size = new Size(560, 164),
+            BackColor = Theme.BgSurface
+        };
+        cardTools.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Border, 1f);
+            e.Graphics.DrawRectangle(pen, 0, 0, cardTools.Width - 1, cardTools.Height - 1);
+        };
+
+        var lblTools = new Label
+        {
+            Text = "MAINTENANCE",
+            Font = Theme.UI(7.75f, FontStyle.Bold),
+            ForeColor = Theme.TextDim,
+            Location = new Point(22, 16),
+            AutoSize = true
+        };
+
+        _btnCheckSettings.Text = "CHECK FOR UPDATES";
+        _btnCheckSettings.IsPrimary = false;
+        _btnCheckSettings.Font = Theme.UI(8.5f, FontStyle.Bold);
+        _btnCheckSettings.Size = new Size(246, 38);
+        _btnCheckSettings.Location = new Point(22, 44);
+        _btnCheckSettings.Click += async (_, _) =>
+        {
+            SwitchTab(0);
+            await CheckUpdatesAsync(allowAutoTrigger: false);
+        };
+
+        _btnRepair.Text = "REPAIR RUNTIME PATCH";
+        _btnRepair.IsPrimary = false;
+        _btnRepair.Font = Theme.UI(8.5f, FontStyle.Bold);
+        _btnRepair.Size = new Size(246, 38);
+        _btnRepair.Location = new Point(288, 44);
+        _btnRepair.Click += async (_, _) =>
+        {
+            SwitchTab(0);
+            await RunGameUpdateAsync(forceRepair: true);
+        };
+
+        _btnOpenGameDir.Text = "OPEN GAME FOLDER";
+        _btnOpenGameDir.IsPrimary = false;
+        _btnOpenGameDir.Font = Theme.UI(8.5f, FontStyle.Bold);
+        _btnOpenGameDir.Size = new Size(162, 36);
+        _btnOpenGameDir.Location = new Point(22, 98);
+        _btnOpenGameDir.Click += (_, _) => OpenFolder(GetGameDir());
+
+        _btnOpenLogsDir.Text = "OPEN LOGS FOLDER";
+        _btnOpenLogsDir.IsPrimary = false;
+        _btnOpenLogsDir.Font = Theme.UI(8.5f, FontStyle.Bold);
+        _btnOpenLogsDir.Size = new Size(162, 36);
+        _btnOpenLogsDir.Location = new Point(198, 98);
+        _btnOpenLogsDir.Click += (_, _) => OpenFolder(GetLogsDir());
+
+        _btnOpenReleases.Text = "GITHUB RELEASES";
+        _btnOpenReleases.IsPrimary = false;
+        _btnOpenReleases.Font = Theme.UI(8.5f, FontStyle.Bold);
+        _btnOpenReleases.Size = new Size(160, 36);
+        _btnOpenReleases.Location = new Point(374, 98);
+        _btnOpenReleases.Click += (_, _) => OpenUrl(UpdateService.ReleasesUrl);
+
+        cardTools.Controls.Add(lblTools);
+        cardTools.Controls.Add(_btnCheckSettings);
+        cardTools.Controls.Add(_btnRepair);
+        cardTools.Controls.Add(_btnOpenGameDir);
+        cardTools.Controls.Add(_btnOpenLogsDir);
+        cardTools.Controls.Add(_btnOpenReleases);
+
+        var footer = new Label
+        {
+            Text = $"Monolith-WinHost Launcher v{_launcherVersion}  \u00B7  {UpdateService.RepoUrl}",
+            Font = Theme.UI(8.5f),
+            ForeColor = Theme.TextDim,
+            Location = new Point(44, 474),
+            AutoSize = true
+        };
+
+        _settingsView.Controls.Add(title);
+        _settingsView.Controls.Add(sub);
+        _settingsView.Controls.Add(cardPrefs);
+        _settingsView.Controls.Add(cardTools);
+        _settingsView.Controls.Add(footer);
+    }
+
+    private void StyleCheckbox(CheckBox cb, string text, int x, int y)
+    {
+        cb.Text = text;
+        cb.ForeColor = Theme.TextPrimary;
+        cb.BackColor = Theme.BgSurface;
+        cb.Font = Theme.UI(9.25f);
+        cb.Location = new Point(x, y);
+        cb.AutoSize = true;
+    }
+
+    private void RefreshVersionLabels()
+    {
+        string localGame = IsGameInstalled()
+            ? (string.IsNullOrWhiteSpace(_localState.GameVersion) ? "Installed" : _localState.GameVersion)
+            : "Not installed";
+
+        _homeGameCurrent.Text = $"Current: {localGame}";
+        _homeLauncherCurrent.Text = $"Current: v{_launcherVersion}";
+
+        if (_lastCheck == null)
+        {
+            _homeGameLatest.Text = "Latest: Checking...";
+            _homeGameLatest.ForeColor = Theme.TextSecondary;
+            _homeLauncherLatest.Text = "Latest: Checking...";
+            _homeLauncherLatest.ForeColor = Theme.TextSecondary;
+            return;
+        }
+
+        if (!_lastCheck.Online || _lastCheck.Manifest == null)
+        {
+            _homeGameLatest.Text = "Latest: Offline";
+            _homeGameLatest.ForeColor = Theme.TextDim;
+            _homeLauncherLatest.Text = "Latest: Offline";
+            _homeLauncherLatest.ForeColor = Theme.TextDim;
+            return;
+        }
+
+        string remoteGame = _lastCheck.Manifest.Game?.Version ?? "";
+        string remoteLauncher = _lastCheck.Manifest.Launcher?.Version ?? "";
+
+        if (_lastCheck.GameUpdateAvailable)
+        {
+            _homeGameLatest.Text = $"Latest: {remoteGame} (update)";
+            _homeGameLatest.ForeColor = Theme.Accent;
+        }
+        else if (!string.IsNullOrWhiteSpace(remoteGame))
+        {
+            _homeGameLatest.Text = $"Latest: {remoteGame} (up to date)";
+            _homeGameLatest.ForeColor = Theme.Ok;
+        }
+        else
+        {
+            _homeGameLatest.Text = "Latest: \u2014";
+            _homeGameLatest.ForeColor = Theme.TextSecondary;
+        }
+
+        if (_lastCheck.LauncherUpdateAvailable)
+        {
+            _homeLauncherLatest.Text = $"Latest: v{remoteLauncher} (update)";
+            _homeLauncherLatest.ForeColor = Theme.Accent;
+        }
+        else if (!string.IsNullOrWhiteSpace(remoteLauncher))
+        {
+            _homeLauncherLatest.Text = $"Latest: v{remoteLauncher} (up to date)";
+            _homeLauncherLatest.ForeColor = Theme.Ok;
+        }
+        else
+        {
+            _homeLauncherLatest.Text = "Latest: \u2014";
+            _homeLauncherLatest.ForeColor = Theme.TextSecondary;
+        }
+    }
+
+    private void UpdateActionState()
+    {
+        bool installed = IsGameInstalled();
+        if (_isBusy || _isInstalling)
+        {
+            _actionMode = PrimaryActionMode.Busy;
+            _primaryBtn.Text = _isInstalling ? "INSTALLING..." : "UPDATING...";
+            _primaryBtn.Enabled = false;
+            _secondaryPlayBtn.Enabled = false;
+            _checkNowLink.Enabled = false;
+            return;
+        }
+
+        _checkNowLink.Enabled = true;
+
+        if (_lastCheck?.LauncherUpdateAvailable == true)
+        {
+            _actionMode = PrimaryActionMode.UpdateLauncher;
+            _primaryBtn.Text = "UPDATE LAUNCHER";
+            _primaryBtn.Enabled = true;
+            _secondaryPlayBtn.Enabled = false;
+            return;
+        }
+
+        if (!installed)
+        {
+            _actionMode = PrimaryActionMode.SetupGame;
+            _primaryBtn.Text = "SETUP GAME";
+            _primaryBtn.Enabled = true;
+            _secondaryPlayBtn.Enabled = false;
+            return;
+        }
+
+        if (_lastCheck?.GameUpdateAvailable == true)
+        {
+            _actionMode = PrimaryActionMode.UpdateGame;
+            _primaryBtn.Text = "UPDATE GAME";
+            _primaryBtn.Enabled = true;
+            _secondaryPlayBtn.Enabled = true;
+            return;
+        }
+
+        _actionMode = PrimaryActionMode.Play;
+        _primaryBtn.Text = "PLAY";
+        _primaryBtn.Enabled = true;
+        _secondaryPlayBtn.Enabled = true;
+    }
+
+    private void SetHomeStatus(string status, string meta = "", double progress = -1)
+    {
+        if (InvokeRequired)
+        {
+            BeginInvoke(() => SetHomeStatus(status, meta, progress));
+            return;
+        }
+        _homeStatus.Text = status;
+        if (meta != null) _homeMeta.Text = meta;
+        if (progress >= 0) _homeProgress.Value = progress;
+    }
+
+    private async Task CheckUpdatesAsync(bool allowAutoTrigger)
+    {
+        if (_isBusy || _isInstalling) return;
+
+        SetHomeStatus("Checking for updates...", $"Fetching {UpdateService.RepoSlug} latest release manifest", 0);
+        _checkNowLink.Enabled = false;
+
+        string currentGame = IsGameInstalled() ? _localState.GameVersion : "";
+        var res = await UpdateService.CheckForUpdatesAsync(currentGame, _launcherVersion);
+        _lastCheck = res;
+        _latestManifest = res.Manifest;
+
+        RefreshVersionLabels();
+        UpdateActionState();
+
+        if (!res.Online || res.Manifest == null)
+        {
+            _homeNotes.Text = "Unable to reach GitHub Releases right now. You can still launch the installed game offline.";
+            SetHomeStatus(IsGameInstalled() ? "Offline mode — ready to launch" : "Setup required", res.ErrorMessage, 0);
+            return;
+        }
+
+        string notes = res.Manifest.Game?.Notes ?? "";
+        _homeNotes.Text = string.IsNullOrWhiteSpace(notes)
+            ? "No release notes published for this version."
+            : notes.Trim();
+
+        if (res.LauncherUpdateAvailable && res.Manifest.Launcher != null)
+        {
+            SetHomeStatus(
+                $"Launcher update available (v{_launcherVersion} \u2192 v{res.Manifest.Launcher.Version})",
+                "Launcher will update itself and restart automatically.",
+                0);
+            if (allowAutoTrigger)
+                await RunLauncherUpdateAsync();
+            return;
+        }
+
+        if (!IsGameInstalled())
+        {
+            SetHomeStatus("Game client not installed yet", "Click SETUP GAME to configure your files and run the installer.", 0);
+            return;
+        }
+
+        if (res.GameUpdateAvailable && res.Manifest.Game != null)
+        {
+            string sz = res.Manifest.Game.PatchSize > 0
+                ? $" ({UpdateService.FormatBytes(res.Manifest.Game.PatchSize)})"
+                : "";
+            string curLabel = string.IsNullOrWhiteSpace(currentGame) ? "unknown" : currentGame;
+            SetHomeStatus(
+                $"Game update available ({curLabel} \u2192 {res.Manifest.Game.Version})",
+                $"Patch download{sz}. Click UPDATE GAME to install.",
+                0);
+            if (allowAutoTrigger && _config.AutoUpdateGame)
+                await RunGameUpdateAsync(forceRepair: false);
+            return;
+        }
+
+        SetHomeStatus("Up to date — ready to launch", $"Game: {(_localState.GameVersion.Length > 0 ? _localState.GameVersion : "Installed")}  \u00B7  Launcher: v{_launcherVersion}", 1.0);
+    }
+
+    private async Task HandlePrimaryActionAsync()
+    {
+        switch (_actionMode)
+        {
+            case PrimaryActionMode.UpdateLauncher:
+                await RunLauncherUpdateAsync();
+                break;
+            case PrimaryActionMode.UpdateGame:
+            case PrimaryActionMode.RetryUpdate:
+                await RunGameUpdateAsync(forceRepair: false);
+                break;
+            case PrimaryActionMode.SetupGame:
+                SwitchTab(1);
+                break;
+            case PrimaryActionMode.Play:
+                LaunchGame(debug: _config.LaunchDebug);
+                break;
+        }
+    }
+
+    private async Task RunLauncherUpdateAsync()
+    {
+        var launcher = _latestManifest?.Launcher;
+        if (launcher == null || string.IsNullOrWhiteSpace(launcher.ExeUrl))
+            return;
+
+        _isBusy = true;
+        _updateCts?.Dispose();
+        _updateCts = new CancellationTokenSource();
+        UpdateActionState();
+
+        string tempExe = Path.Combine(Path.GetTempPath(), $"BlackBeaconLauncher_{launcher.Version}.exe");
+
+        try
+        {
+            SetHomeStatus($"Updating launcher to v{launcher.Version}...", "Connecting to GitHub Releases...", 0);
+
+            var progress = new Progress<DownloadProgress>(p =>
+            {
+                double frac = p.TotalBytes > 0 ? (double)p.BytesReceived / p.TotalBytes : 0;
+                string totalStr = p.TotalBytes > 0 ? UpdateService.FormatBytes(p.TotalBytes) : "?";
+                SetHomeStatus(
+                    $"Downloading launcher v{launcher.Version}...",
+                    $"{UpdateService.FormatBytes(p.BytesReceived)} / {totalStr}  \u00B7  {UpdateService.FormatBytes((long)p.BytesPerSecond)}/s",
+                    frac);
+            });
+
+            await UpdateService.DownloadAndVerifyAsync(launcher.ExeUrl, launcher.ExeSha256, tempExe, progress, _updateCts.Token);
+            SetHomeStatus("Restarting launcher...", "Applying update...", 1.0);
+            UpdateService.LaunchSelfUpdateAndExit(tempExe);
+        }
+        catch (Exception ex)
+        {
+            _isBusy = false;
+            _actionMode = PrimaryActionMode.UpdateLauncher;
+            UpdateActionState();
+            SetHomeStatus("Launcher update failed", ex.Message, 0);
+            MessageBox.Show(this, $"Launcher update failed:\n\n{ex.Message}", "Update Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+    }
+
+    private async Task RunGameUpdateAsync(bool forceRepair)
+    {
+        if (_latestManifest?.Game == null || string.IsNullOrWhiteSpace(_latestManifest.Game.PatchUrl))
+        {
+            await CheckUpdatesAsync(allowAutoTrigger: false);
+            if (_latestManifest?.Game == null || string.IsNullOrWhiteSpace(_latestManifest.Game.PatchUrl))
+                return;
+        }
+
+        if (UpdateService.IsGameRunning())
+        {
+            MessageBox.Show(
+                this,
+                "BBWinHost.exe is currently running. Please close the game before updating.",
+                "Game Running",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+            SetHomeStatus("Close BBWinHost.exe to update", "Waiting for game process to exit.", 0);
+            return;
+        }
+
+        var game = _latestManifest.Game;
+        _isBusy = true;
+        _updateCts?.Dispose();
+        _updateCts = new CancellationTokenSource();
+        UpdateActionState();
+
+        string tempZip = Path.Combine(Path.GetTempPath(), $"BlackBeacon_Patch_{game.Version}.zip");
+
+        try
+        {
+            string verb = forceRepair ? "Repairing" : "Updating";
+            SetHomeStatus($"{verb} game to {game.Version}...", "Connecting to GitHub Releases...", 0);
+
+            var progress = new Progress<DownloadProgress>(p =>
+            {
+                double frac = p.TotalBytes > 0 ? (double)p.BytesReceived / p.TotalBytes : 0;
+                string totalStr = p.TotalBytes > 0 ? UpdateService.FormatBytes(p.TotalBytes) : "?";
+                SetHomeStatus(
+                    $"{verb} game ({game.Version})...",
+                    $"{UpdateService.FormatBytes(p.BytesReceived)} / {totalStr}  \u00B7  {UpdateService.FormatBytes((long)p.BytesPerSecond)}/s",
+                    frac * 0.85);
+            });
+
+            await UpdateService.DownloadAndVerifyAsync(game.PatchUrl, game.PatchSha256, tempZip, progress, _updateCts.Token);
+
+            SetHomeStatus("Applying runtime patch...", "Verifying and updating managed files (StreamingAssets untouched).", 0.90);
+            await UpdateService.ApplyGamePatchAsync(
+                tempZip,
+                GetGameDir(),
+                _rootDir,
+                game.Version,
+                msg => SetHomeStatus(msg, "Preserving game data & settings...", 0.94),
+                _updateCts.Token);
+
+            _localState.GameVersion = game.Version;
+            _config.InstalledGameVersion = game.Version;
+            SaveConfig();
+
+            _lastCheck = new UpdateCheckResult(
+                Online: true,
+                Manifest: _latestManifest,
+                LauncherUpdateAvailable: false,
+                GameUpdateAvailable: false,
+                ErrorMessage: "");
+
+            _isBusy = false;
+            RefreshVersionLabels();
+            UpdateActionState();
+            SetHomeStatus("Update complete — ready to launch", $"Game: {game.Version}  \u00B7  Launcher: v{_launcherVersion}", 1.0);
+        }
+        catch (Exception ex)
+        {
+            _isBusy = false;
+            _actionMode = PrimaryActionMode.RetryUpdate;
+            _primaryBtn.Text = "RETRY";
+            _primaryBtn.Enabled = true;
+            _secondaryPlayBtn.Enabled = IsGameInstalled();
+            _checkNowLink.Enabled = true;
+            SetHomeStatus("Update failed — click RETRY", ex.Message, 0);
+            MessageBox.Show(this, $"Game update failed:\n\n{ex.Message}", "Update Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     private void UpdateCriwareStatus()
@@ -236,7 +1224,7 @@ public sealed class MainForm : Form
         string dir = _criBox.Text.Trim();
         if (string.IsNullOrEmpty(dir))
         {
-            _criStatus.ForeColor = RedWarn;
+            _criStatus.ForeColor = Theme.Warn;
             _criStatus.Text = "No CRIWARE folder selected (optional: audio & .usm video will be disabled).";
             return;
         }
@@ -244,27 +1232,19 @@ public sealed class MainForm : Form
         bool hasVpx = File.Exists(Path.Combine(dir, "cri_mana_vpx.dll"));
         if (hasUnity && hasVpx)
         {
-            _criStatus.ForeColor = GreenOk;
+            _criStatus.ForeColor = Theme.Ok;
             _criStatus.Text = "OK: Found cri_ware_unity.dll and cri_mana_vpx.dll.";
         }
         else
         {
-            _criStatus.ForeColor = RedWarn;
+            _criStatus.ForeColor = Theme.Warn;
             _criStatus.Text = $"Missing in folder: {(hasUnity ? "" : "cri_ware_unity.dll ")}{(hasVpx ? "" : "cri_mana_vpx.dll")}";
         }
     }
 
-    private void UpdateLaunchButtons()
+    private void SetInstalling(bool running)
     {
-        string exe = Path.Combine(_outBox.Text.Trim(), "BBWinHost.exe");
-        bool ready = !_isRunning && !string.IsNullOrWhiteSpace(_outBox.Text) && File.Exists(exe);
-        _launchBtn.Enabled = ready;
-        _launchDebugBtn.Enabled = ready;
-    }
-
-    private void SetRunning(bool running)
-    {
-        _isRunning = running;
+        _isInstalling = running;
         _apkBox.Enabled = !running;
         _cdnBox.Enabled = !running;
         _criBox.Enabled = !running;
@@ -272,7 +1252,7 @@ public sealed class MainForm : Form
         foreach (var b in _browseBtns) b.Enabled = !running;
         _installBtn.Enabled = !running;
         _depsBtn.Enabled = !running;
-        UpdateLaunchButtons();
+        UpdateActionState();
     }
 
     private void AppendLog(string line)
@@ -286,13 +1266,12 @@ public sealed class MainForm : Form
         var m = Regex.Match(line, @"\[(\d+)/(\d+)\]");
         if (m.Success && int.TryParse(m.Groups[1].Value, out int done) && int.TryParse(m.Groups[2].Value, out int total) && total > 0)
         {
-            _progress.Style = ProgressBarStyle.Continuous;
-            _progress.Value = Math.Clamp(10 + (int)(done * 75.0 / total), 10, 85);
+            _setupProgress.Value = Math.Clamp(0.10 + (done * 0.75 / total), 0.10, 0.85);
         }
-        else if (line.Contains("Running Il2CppDumper")) _progress.Value = 5;
-        else if (line.Contains("Injecting and patching")) _progress.Value = 88;
-        else if (line.Contains("Migrating Unity TagManager")) _progress.Value = 95;
-        else if (line.Contains("Installation complete!")) _progress.Value = 100;
+        else if (line.Contains("Running Il2CppDumper")) _setupProgress.Value = 0.05;
+        else if (line.Contains("Injecting and patching")) _setupProgress.Value = 0.88;
+        else if (line.Contains("Migrating Unity TagManager")) _setupProgress.Value = 0.95;
+        else if (line.Contains("Installation complete!")) _setupProgress.Value = 1.0;
     }
 
     private static (int exitCode, string output) RunQuickCommand(string exe, string args)
@@ -320,17 +1299,15 @@ public sealed class MainForm : Form
 
     private void CheckDependencies(bool showPopupAlways)
     {
-        var lines = new System.Text.StringBuilder();
+        var lines = new StringBuilder();
         bool missingRequired = false;
 
-        // 1. Python 3.10+
         var (pyExe, pyPrefix) = ResolvePython();
         if (!string.IsNullOrEmpty(pyExe))
         {
             var (_, pyVer) = RunQuickCommand(pyExe, $"{pyPrefix}--version");
             lines.AppendLine($"[OK]   Python: {pyVer}");
 
-            // 2. Python packages
             var (pkgRc, _) = RunQuickCommand(pyExe, $"{pyPrefix}-c \"import UnityPy, lz4, Crypto\"");
             lines.AppendLine(pkgRc == 0
                 ? "[OK]   Python packages: UnityPy, lz4, pycryptodome"
@@ -342,7 +1319,6 @@ public sealed class MainForm : Form
             lines.AppendLine("[MISS] Python 3.10+ not found (install from https://www.python.org/downloads/)");
         }
 
-        // 3. .NET 9 Runtime (skip requirement if self-contained)
         string winPatcherExe = Path.Combine(_rootDir, "tools", "WinPatcher", "WinPatcher.exe");
         bool isSelfContained = File.Exists(winPatcherExe) && new FileInfo(winPatcherExe).Length > 10 * 1024 * 1024;
         if (isSelfContained)
@@ -353,9 +1329,7 @@ public sealed class MainForm : Form
         {
             var (dnRc, dnOut) = RunQuickCommand("dotnet", "--list-runtimes");
             if (dnRc == 0 && dnOut.Contains("Microsoft.NETCore.App 9."))
-            {
                 lines.AppendLine("[OK]   .NET 9 Runtime: Installed");
-            }
             else
             {
                 missingRequired = true;
@@ -363,7 +1337,6 @@ public sealed class MainForm : Form
             }
         }
 
-        // 4. Patcher tools
         bool hasWinPatcher = File.Exists(Path.Combine(_rootDir, "tools", "WinPatcher", "WinPatcher.exe"));
         bool hasCriPatcher = File.Exists(Path.Combine(_rootDir, "tools", "CriWarePatcher", "CriWarePatcher.exe"));
         if (hasWinPatcher && hasCriPatcher)
@@ -374,7 +1347,6 @@ public sealed class MainForm : Form
             lines.AppendLine("[MISS] Patchers missing in tools\\ (WinPatcher.exe / CriWarePatcher.exe)");
         }
 
-        // 5. Il2CppDumper
         bool hasDumper = File.Exists(Path.Combine(_rootDir, "tools", "Il2CppDumper", "Il2CppDumper.exe"));
         lines.AppendLine(hasDumper
             ? "[OK]   Il2CppDumper: Present in tools\\Il2CppDumper\\"
@@ -383,7 +1355,7 @@ public sealed class MainForm : Form
         string report = lines.ToString().TrimEnd();
         _logBox.AppendText("=== Dependency Check ===" + Environment.NewLine + report + Environment.NewLine + Environment.NewLine);
 
-        if (missingRequired || showPopupAlways)
+        if (showPopupAlways)
         {
             string header = missingRequired
                 ? "Some required dependencies are missing:\n\n"
@@ -456,8 +1428,8 @@ public sealed class MainForm : Form
 
         SaveConfig();
         _logBox.Clear();
-        _progress.Value = 2;
-        SetRunning(true);
+        _setupProgress.Value = 0.02;
+        SetInstalling(true);
 
         bool hasCri = !string.IsNullOrEmpty(cri) &&
                       File.Exists(Path.Combine(cri, "cri_ware_unity.dll")) &&
@@ -488,11 +1460,24 @@ public sealed class MainForm : Form
             return proc.ExitCode;
         });
 
-        SetRunning(false);
+        SetInstalling(false);
         if (exitCode == 0)
         {
-            _progress.Value = 100;
+            _setupProgress.Value = 1.0;
             AppendLog("[Launcher] Install finished successfully.");
+
+            string ver = _latestManifest?.Game?.Version ?? _localState.GameVersion;
+            if (!string.IsNullOrWhiteSpace(ver))
+            {
+                _localState.GameVersion = ver;
+                _config.InstalledGameVersion = ver;
+                UpdateService.WriteLocalVersionState(_rootDir, outDir, ver, _launcherVersion);
+                SaveConfig();
+            }
+
+            RefreshVersionLabels();
+            UpdateActionState();
+            SetHomeStatus("Install complete — ready to launch", $"Game: {(_localState.GameVersion.Length > 0 ? _localState.GameVersion : "Installed")}", 1.0);
         }
         else
         {
@@ -502,7 +1487,7 @@ public sealed class MainForm : Form
             AppendLog($"[Launcher] {errExplain}");
             MessageBox.Show(
                 this,
-                $"Install failed ({errCode}: {errTitle})\n\n{errExplain}\n\nTip: Click 'Export Log' to save the full log.",
+                $"Install failed ({errCode}: {errTitle})\n\n{errExplain}\n\nTip: Click 'EXPORT LOG' to save the full log.",
                 $"Install Failed - {errCode}",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
@@ -534,33 +1519,36 @@ public sealed class MainForm : Form
             return ("ERR_DISK_FULL", "Insufficient Disk Space", "Repacking AssetBundles requires ~10 GB of free space on the target drive. Free up space or choose another Target Install Directory.");
         if (low.Contains("bulk_repack_win64") || low.Contains("failed="))
             return ("ERR_BUNDLE_REPACK", "AssetBundle Repack Failed", "One or more AssetBundles failed to decrypt/repack. Verify the APK and CDN folder are complete and not corrupted.");
-        return ("ERR_UNKNOWN", $"Installer Exited With Code {exitCode}", "An unexpected error occurred during installation. Inspect the log box or click 'Export Log' for details.");
+        return ("ERR_UNKNOWN", $"Installer Exited With Code {exitCode}", "An unexpected error occurred during installation. Inspect the log box or click 'EXPORT LOG' for details.");
     }
 
     private void ExportLog()
     {
         try
         {
+            string outDir = GetGameDir();
             using var dlg = new SaveFileDialog
             {
                 Title = "Export Installer & Game Log",
                 Filter = "Text Files (*.txt)|*.txt|Log Files (*.log)|*.log|All Files (*.*)|*.*",
                 FileName = $"BlackBeacon_Log_{DateTime.Now:yyyyMMdd_HHmmss}.txt",
-                InitialDirectory = Directory.Exists(_outBox.Text.Trim()) ? _outBox.Text.Trim() : _rootDir
+                InitialDirectory = Directory.Exists(outDir) ? outDir : _rootDir
             };
             if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
-            var sb = new System.Text.StringBuilder();
+            var sb = new StringBuilder();
             sb.AppendLine("=== BlackBeaconLauncher Log ===");
             sb.AppendLine($"Exported: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+            sb.AppendLine($"Launcher: v{_launcherVersion}");
+            sb.AppendLine($"Game Ver: {_localState.GameVersion}");
             sb.AppendLine($"APK: {_apkBox.Text.Trim()}");
             sb.AppendLine($"CDN: {_cdnBox.Text.Trim()}");
             sb.AppendLine($"CRIWARE: {_criBox.Text.Trim()}");
-            sb.AppendLine($"Target: {_outBox.Text.Trim()}");
+            sb.AppendLine($"Target: {outDir}");
             sb.AppendLine();
             sb.AppendLine(_logBox.Text);
 
-            string playerLog = Path.Combine(_outBox.Text.Trim(), "player.log");
+            string playerLog = Path.Combine(outDir, "player.log");
             if (File.Exists(playerLog))
             {
                 var allLines = File.ReadAllLines(playerLog);
@@ -583,9 +1571,13 @@ public sealed class MainForm : Form
     private void LaunchGame(bool debug)
     {
         SaveConfig();
-        string outDir = _outBox.Text.Trim();
+        string outDir = GetGameDir();
         string exe = Path.Combine(outDir, "BBWinHost.exe");
-        if (!File.Exists(exe)) return;
+        if (!File.Exists(exe))
+        {
+            SwitchTab(1);
+            return;
+        }
 
         string logPath = Path.Combine(outDir, "player.log");
         string args = debug
@@ -597,36 +1589,77 @@ public sealed class MainForm : Form
             WorkingDirectory = outDir,
             UseShellExecute = true
         });
+
+        if (_config.CloseOnLaunch)
+            Close();
+    }
+
+    private string GetLogsDir()
+    {
+        string localLow = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) + "Low", "BBWin");
+        if (Directory.Exists(localLow)) return localLow;
+        return GetGameDir();
+    }
+
+    private static void OpenFolder(string path)
+    {
+        try
+        {
+            if (Directory.Exists(path))
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{path}\"") { UseShellExecute = true });
+        }
+        catch { }
+    }
+
+    private static void OpenUrl(string url)
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+        catch { }
     }
 
     private void LoadConfig()
     {
-        _outBox.Text = Path.Combine(_rootDir, "Game");
+        _config = new LauncherConfig { OutPath = Path.Combine(_rootDir, "Game") };
         if (!File.Exists(_configPath)) return;
         try
         {
-            var cfg = JsonSerializer.Deserialize<LauncherConfig>(File.ReadAllText(_configPath));
-            if (cfg == null) return;
-            if (!string.IsNullOrWhiteSpace(cfg.ApkPath)) _apkBox.Text = cfg.ApkPath;
-            if (!string.IsNullOrWhiteSpace(cfg.CdnPath)) _cdnBox.Text = cfg.CdnPath;
-            if (!string.IsNullOrWhiteSpace(cfg.CriwarePath)) _criBox.Text = cfg.CriwarePath;
-            if (!string.IsNullOrWhiteSpace(cfg.OutPath)) _outBox.Text = cfg.OutPath;
+            var loaded = JsonSerializer.Deserialize<LauncherConfig>(File.ReadAllText(_configPath));
+            if (loaded != null)
+            {
+                if (string.IsNullOrWhiteSpace(loaded.OutPath))
+                    loaded.OutPath = Path.Combine(_rootDir, "Game");
+                _config = loaded;
+            }
         }
         catch { }
+    }
+
+    private void ApplyConfigToControls()
+    {
+        _apkBox.Text = _config.ApkPath;
+        _cdnBox.Text = _config.CdnPath;
+        _criBox.Text = _config.CriwarePath;
+        _outBox.Text = _config.OutPath;
+        _chkAutoUpdate.Checked = _config.AutoUpdateGame;
+        _chkCloseOnLaunch.Checked = _config.CloseOnLaunch;
+        _chkDebugLaunch.Checked = _config.LaunchDebug;
     }
 
     private void SaveConfig()
     {
         try
         {
-            var cfg = new LauncherConfig
-            {
-                ApkPath = _apkBox.Text.Trim(),
-                CdnPath = _cdnBox.Text.Trim(),
-                CriwarePath = _criBox.Text.Trim(),
-                OutPath = _outBox.Text.Trim()
-            };
-            File.WriteAllText(_configPath, JsonSerializer.Serialize(cfg, new JsonSerializerOptions { WriteIndented = true }));
+            _config.ApkPath = _apkBox.Text.Trim();
+            _config.CdnPath = _cdnBox.Text.Trim();
+            _config.CriwarePath = _criBox.Text.Trim();
+            _config.OutPath = _outBox.Text.Trim();
+            _config.AutoUpdateGame = _chkAutoUpdate.Checked;
+            _config.CloseOnLaunch = _chkCloseOnLaunch.Checked;
+            _config.LaunchDebug = _chkDebugLaunch.Checked;
+            File.WriteAllText(_configPath, JsonSerializer.Serialize(_config, new JsonSerializerOptions { WriteIndented = true }));
         }
         catch { }
     }
