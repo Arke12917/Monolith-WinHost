@@ -64,8 +64,12 @@ def main():
     sa = json.load(open(sa_json, "r", encoding="utf-8"))
     existing = set(sa["names"])
     added = 0
+    # Assemblies that are registered even when this script did not inject them (they ship in runtime/ or are copied elsewhere).
+    # DOTweenPro.dll and DOTweenPro.Scripts.dll are the real replacements in runtime/; step 2 skips the dummy copies because
+    # the files already exist, so without these two entries the game would never register them.
     ensure_registered = list(injected) + [
-        "Cinemachine.dll", "DOTween.dll", "DOTween.Modules.dll", "Newtonsoft.Json.dll",
+        "Cinemachine.dll", "DOTween.dll", "DOTween.Modules.dll", "DOTweenPro.dll", "DOTweenPro.Scripts.dll",
+        "Newtonsoft.Json.dll",
         "LitJson.dll", "UniRx.Async.dll", "AOTMain.dll", "HostBootstrap.dll",
         "CriWareImpl.dll", "Pathfinding.Ionic.Zip.Reduced.dll", "Unpacker.dll",
         "HiveSDKv4.dll", "XIGNCode3.dll", "GooglePlayGamesUtil.dll",
