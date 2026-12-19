@@ -121,6 +121,9 @@ def extract_hotupdate_dlls(apk_path, cdn_dir, out_dir):
 
     for ab_name in HOTUPDATE_BUNDLES:
         raw = None
+        apk_entry = f"assets/assetbundles/{ab_name}"
+        if apk_entry in zf.namelist():
+            raw = zf.open(apk_entry).read()
         if cdn_dir and os.path.isdir(cdn_dir):
             for root, dirs, files in os.walk(cdn_dir):
                 dirs[:] = [d for d in dirs if d.lower() not in ("apk", "win64_assetbundles", "game", "blackbeaconpublic")]
@@ -128,10 +131,6 @@ def extract_hotupdate_dlls(apk_path, cdn_dir, out_dir):
                     with open(os.path.join(root, ab_name), "rb") as fp:
                         raw = fp.read()
                     break
-        # Prefer patched APK hotfix/gameupdate bundles if present in APK
-        apk_entry = f"assets/assetbundles/{ab_name}"
-        if apk_entry in zf.namelist():
-            raw = zf.open(apk_entry).read()
         if raw is None:
             continue
 

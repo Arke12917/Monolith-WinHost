@@ -2232,6 +2232,13 @@ local function _bb_guard_level_end_diag(modname, m)
   local function log_le(msg)
     CS.UnityEngine.Debug.Log('[BBHost-LevelEndDiag] ' .. tostring(msg))
   end
+  local native_maze_subrooms = {
+    ['101503'] = true, ['101504'] = true, ['101505'] = true, ['101506'] = true,
+    ['102306'] = true, ['102307'] = true, ['102308'] = true,
+  }
+  local function is_native_maze_subroom(rid)
+    return native_maze_subrooms[tostring(rid)] == true
+  end
   if not _G._bb_flush_pending_settle then
     _G._bb_flush_pending_settle = function()
       local p = _G._bb_pending_settle
@@ -2285,6 +2292,11 @@ local function _bb_guard_level_end_diag(modname, m)
     _G._bb_check_pending_fight_end = function()
       local p = _G._bb_pending_fight_end
       if not p then return false end
+      if is_native_maze_subroom(p.room_id) then
+        _G._bb_pending_fight_end = nil
+        log_le('Skipping gs2c_fight_end watchdog for native maze sub-room=' .. tostring(p.room_id))
+        return true
+      end
       if os.clock() < p.deadline then return false end
       _G._bb_pending_fight_end = nil
       pcall(function()
@@ -2463,8 +2475,13 @@ local function _bb_guard_level_end_diag(modname, m)
               local rm = (sl and sl.v_room) or (TowerMgr and TowerMgr.get_cur_room and TowerMgr:get_cur_room())
               local rid = rm and rm.v_room_id
               if rid ~= nil then
-                _G._bb_pending_fight_end = { room_id = rid, is_win = true, deadline = os.clock() + 2.0 }
-                log_le(string.format('Armed gs2c_fight_end watchdog for room=%s (2.0s)', tostring(rid)))
+                if is_native_maze_subroom(rid) then
+                  _G._bb_pending_fight_end = nil
+                  log_le('Skipping gs2c_fight_end watchdog for native maze sub-room=' .. tostring(rid))
+                else
+                  _G._bb_pending_fight_end = { room_id = rid, is_win = true, deadline = os.clock() + 2.0 }
+                  log_le(string.format('Armed gs2c_fight_end watchdog for room=%s (2.0s)', tostring(rid)))
+                end
               end
             end)
           end

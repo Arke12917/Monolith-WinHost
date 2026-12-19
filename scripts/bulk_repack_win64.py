@@ -1,5 +1,6 @@
 import argparse
 import concurrent.futures
+import json
 import os
 import shutil
 import time
@@ -9,19 +10,6 @@ import UnityPy
 from UnityPy.enums import BuildTarget
 
 KEY_BYTES = bytes.fromhex("5f6c4e3f3a3f233f3f3f3f663f1a3f3f")
-
-PATCHED_APK_KEEP = {
-    "6712a05740da999dbb9427c4fbb05d64.ab",  # gameconfigs.prefab
-    "71b12531d9b9cfa36956f94bbdffb590.ab",  # luagame.txt
-    "eb6c803368441cf46b616f2008ca930c.ab",  # luaconfig.txt
-    "4f095a943dde518f607197f8697e862c.ab",  # luabehavior.txt
-    "1f17bd6348f825acffa7f9758705c960.ab",  # luacsshare.txt
-    "5d591fc0e0caccd96ce6d5299949ea85.ab",  # luarawconfig
-    "99b4010a6bac7552758dda5cf1cdb3e8.ab",  # jsonconfig.txt
-    "b0f3320fb81556f2c9d6fbb8b7f17f30.ab",  # gameupdate.dll
-    "7e7a3c98bff5941d4742e962f0956d51.ab",  # hotfix.dll
-    "3a1d5f812beb5f5855b9d6addfb4e33a.ab",  # aot.dll
-}
 
 MEDIA_EXTS = (".acf", ".acb", ".awb", ".usm", ".mp4")
 
@@ -34,13 +22,51 @@ def init_worker(apk_path):
     _zf = zipfile.ZipFile(apk_path, "r")
 
 
-def process_one(item):
-    bname, src_kind, src_path, out_dir = item
-    out_p = os.path.join(out_dir, bname)
-    if os.path.exists(out_p) and os.path.getsize(out_p) > 0:
-        return True, bname, "skipped"
-
+def load_source_manifest(path):
     try:
+        with open(path, "r", encoding="utf-8") as fp:
+            manifest = json.load(fp)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(manifest, dict) or manifest.get("version") != 1 or not isinstance(manifest.get("sources"), dict):
+        raise ValueError(f"Invalid assetbundle source manifest: {path}")
+    return manifest["sources"]
+
+
+def source_signature(src_kind, src_path, apk_stat=None, apk_info=None):
+    if src_kind == "APK":
+        return {
+            "kind": src_kind,
+            "apk_size": apk_stat.st_size,
+            "apk_mtime_ns": apk_stat.st_mtime_ns,
+            "entry_crc": apk_info.CRC,
+            "entry_size": apk_info.file_size,
+        }
+
+    src_stat = os.stat(src_path)
+    return {
+        "kind": src_kind,
+        "path": os.path.normcase(os.path.abspath(src_path)),
+        "size": src_stat.st_size,
+        "mtime_ns": src_stat.st_mtime_ns,
+    }
+
+
+def save_source_manifest(path, sources):
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fp:
+        json.dump({"version": 1, "sources": sources}, fp, sort_keys=True)
+    os.replace(tmp_path, path)
+
+
+def process_one(item):
+    bname, src_kind, src_path, out_dir, signature, cached_signature = item
+    out_p = os.path.join(out_dir, bname)
+    try:
+        if os.path.exists(out_p) and os.path.getsize(out_p) > 0:
+            if cached_signature == signature:
+                return True, bname, "skipped"
+
         if src_kind == "CDN":
             with open(src_path, "rb") as fp:
                 raw = fp.read()
@@ -113,8 +139,16 @@ def main():
                     cdn_map[fn] = os.path.join(root, fn)
 
     with zipfile.ZipFile(args.apk, "r") as zf:
-        apk_entries = [n for n in zf.namelist() if n.startswith("assets/assetbundles/") and n.endswith(".ab")]
+        apk_infos = {
+            info.filename: info
+            for info in zf.infolist()
+            if info.filename.startswith("assets/assetbundles/") and info.filename.endswith(".ab")
+        }
+        apk_entries = list(apk_infos)
 
+    manifest_path = os.path.join(args.out, ".bulk_repack_manifest.json")
+    cached_sources = load_source_manifest(manifest_path)
+    apk_stat = os.stat(args.apk)
     tasks = {}
     for n in apk_entries:
         bname = os.path.basename(n)
@@ -126,7 +160,14 @@ def main():
             cdn_overrides += 1
         tasks[bname] = (bname, "CDN", path, args.out)
 
-    work = [tasks[k] for k in sorted(tasks)]
+    work = []
+    current_sources = {}
+    for bname in sorted(tasks):
+        task = tasks[bname]
+        apk_info = apk_infos.get(task[2]) if task[1] == "APK" else None
+        signature = source_signature(task[1], task[2], apk_stat, apk_info)
+        current_sources[bname] = signature
+        work.append((*task, signature, cached_sources.get(bname)))
     print(f"APK bundles: {len(apk_entries)}, CDN bundles: {len(cdn_map)}, CDN overrides: {cdn_overrides}, Total unique: {len(work)}")
 
     ok = 0
@@ -148,6 +189,9 @@ def main():
                 print(f"[{done}/{len(work)}] ok={ok} (skipped={skipped}), failed={len(failed)}, elapsed={elapsed:.1f}s", flush=True)
 
     stage_media(args.cdn, args.apk, args.out)
+
+    if not failed:
+        save_source_manifest(manifest_path, current_sources)
 
     total_bytes = sum(os.path.getsize(os.path.join(args.out, f)) for f in os.listdir(args.out) if os.path.isfile(os.path.join(args.out, f)))
     elapsed = time.time() - t0
