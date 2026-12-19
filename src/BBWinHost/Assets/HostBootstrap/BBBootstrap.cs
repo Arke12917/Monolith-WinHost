@@ -2082,16 +2082,12 @@ local function _bb_apply_fight_hud(ui_obj)
       ui_obj._bb_hud_applied_3d = true
       CS.UnityEngine.Debug.Log('[BBHost-HUD] Applied 3D View HUD')
     end
-  else
+  elseif ui_obj._bb_hud_applied_3d == true then
+    -- Only undo what the 3D HUD changed. The skill buttons' own geometry is NOT restored from the cache: it was taken before the saved
+    -- battle-button layout loaded, so writing it back would overwrite the player's layout. The game re-applies the layout below.
     for bname, orig in pairs(ui_obj._bb_hud_orig) do
       local go = ui_obj.v_uiobjects[bname]
       if go then
-        local rt = go:GetComponent(typeof(CS.UnityEngine.RectTransform))
-        rt.anchorMin = orig.amin
-        rt.anchorMax = orig.amax
-        rt.pivot = orig.pivot
-        rt.anchoredPosition = orig.apos
-        rt.localScale = orig.scale
         local pct, bg, txtComp = _bb_find_pctouch_info(go)
         if pct then
           local pctRt = pct:GetComponent(typeof(CS.UnityEngine.RectTransform))
@@ -2116,6 +2112,9 @@ local function _bb_apply_fight_hud(ui_obj)
           end
         end
       end
+    end
+    if ui_obj.load_setting_layout then
+      pcall(function() ui_obj:load_setting_layout() end)
     end
     if BattleSettingMgr and BattleSettingMgr._update_input_setting then
       pcall(function() BattleSettingMgr:_update_input_setting() end)
