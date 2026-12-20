@@ -5,7 +5,11 @@ param(
     [string]$LauncherVersion = "1.1.0",
     [string]$MinSetupVersion = "m8.2",
     [string]$Notes = "Updated Windows host runtime and launcher.",
-    [string]$RepoSlug = "KoDPlayz/Monolith-WinHost"
+    [string]$RepoSlug = "KoDPlayz/Monolith-WinHost",
+
+    # The PC kit built by build_standalone_installer.ps1 (dist\BlackBeacon_PC_Kit.zip). When given, the manifest gets a "kit" entry so another
+    # installer can download the kit and verify it. The launcher ignores the entry, so older launchers are not affected.
+    [string]$KitZip = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -76,6 +80,15 @@ $Manifest = [ordered]@{
     }
 }
 
+if ($KitZip) {
+    if (-not (Test-Path $KitZip)) { throw "KitZip not found: $KitZip" }
+    $Manifest["kit"] = [ordered]@{
+        url    = "$BaseUrl/BlackBeacon_PC_Kit.zip"
+        sha256 = (Get-FileHash -Path $KitZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        size   = (Get-Item $KitZip).Length
+    }
+}
+
 $ManifestPath = Join-Path $Dist "manifest.json"
 $Manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $ManifestPath -Encoding UTF8
 
@@ -84,3 +97,4 @@ Write-Host "DONE! Upload these 3 files to your GitHub Release ($GameVersion):"
 Write-Host "  1. $PatchZip ($([math]::Round($PatchSize / 1MB, 2)) MB)"
 Write-Host "  2. $LauncherExe ($([math]::Round($LauncherSize / 1MB, 2)) MB)"
 Write-Host "  3. $ManifestPath"
+if ($KitZip) { Write-Host "  4. $KitZip (PC kit, upload as BlackBeacon_PC_Kit.zip)" }
