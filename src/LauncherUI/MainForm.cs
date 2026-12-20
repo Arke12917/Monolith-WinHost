@@ -1505,7 +1505,8 @@ public sealed class MainForm : Form
     private static (string code, string title, string explanation) DiagnoseInstallError(string log, int exitCode)
     {
         string low = (log ?? "").ToLowerInvariant();
-        if (low.Contains("not found") && low.Contains("apk"))
+        // install.py prints "ERROR: APK file not found: <path>". Matching only "not found" and "apk" also caught "Il2CppDumper.exe not found" next to the .apk path in the command line.
+        if (low.Contains("apk file not found"))
             return ("ERR_NO_APK", "APK File Not Found", "The selected .apk file could not be opened. Verify the path exists and is readable.");
         if (low.Contains("2147516566") || (low.Contains("il2cppdumper") && low.Contains("dotnet")))
             return ("ERR_IL2CPP_DOTNET", "Il2CppDumper Runtime Error", "Il2CppDumper could not start due to a missing runtime. Delete tools\\Il2CppDumper\\ and re-run Install so the Windows .NET Framework release is downloaded.");
