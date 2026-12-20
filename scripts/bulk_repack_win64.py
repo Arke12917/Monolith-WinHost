@@ -3,11 +3,16 @@ import concurrent.futures
 import json
 import os
 import shutil
+import sys
 import time
 import zipfile
 
 import UnityPy
 from UnityPy.enums import BuildTarget
+
+# The embedded Python's python312._pth file switches off the rule that puts the script's own folder on sys.path, so the helper module that sits
+# next to this script is not found unless its folder is added by hand. (Running with a normal Python does not need this, which is how it was missed.)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import hdr_texture_fix
 

@@ -1510,10 +1510,15 @@ public sealed class MainForm : Form
             return ("ERR_NO_APK", "APK File Not Found", "The selected .apk file could not be opened. Verify the path exists and is readable.");
         if (low.Contains("2147516566") || (low.Contains("il2cppdumper") && low.Contains("dotnet")))
             return ("ERR_IL2CPP_DOTNET", "Il2CppDumper Runtime Error", "Il2CppDumper could not start due to a missing runtime. Delete tools\\Il2CppDumper\\ and re-run Install so the Windows .NET Framework release is downloaded.");
-        if (low.Contains("il2cppdumper") && (low.Contains("timed out") || low.Contains("urlopen") || low.Contains("github")))
+        // Only the messages install.py prints when the curl.exe retry has failed as well; the words "urlopen" and "github" also appear in the log of a download that failed in Python and then succeeded through curl.
+        if (low.Contains("curl.exe could not download") || low.Contains("curl.exe is not available"))
             return ("ERR_IL2CPP_DOWNLOAD", "Il2CppDumper Download Failed", "Could not download Il2CppDumper from GitHub. Check your internet connection or manually extract Il2CppDumper.exe into tools\\Il2CppDumper\\.");
         if (low.Contains("did not produce dummydll") || (low.Contains("il2cppdumper") && low.Contains("error")))
             return ("ERR_IL2CPP_FAILED", "Il2CppDumper Failed", "Il2CppDumper failed to extract DummyDll from libil2cpp.so + global-metadata.dat. Confirm you selected the valid Black Beacon Global APK.");
+        // A module of the installer's own scripts that Python cannot find is a packaging problem, not a missing pip package.
+        var missingModule = System.Text.RegularExpressions.Regex.Match(low, "no module named '([^']+)'");
+        if (missingModule.Success && missingModule.Groups[1].Value is not ("unitypy" or "lz4" or "crypto"))
+            return ("ERR_INSTALLER_FILES", "Installer Script Missing", $"Python could not import '{missingModule.Groups[1].Value}', a file of the installer's scripts folder. Re-run the Setup exe so the scripts folder is restored, then retry.");
         if (low.Contains("modulenotfounderror") || low.Contains("pip"))
             return ("ERR_PIP_FAILED", "Python Dependency Install Failed", "A required Python package (UnityPy, lz4, or pycryptodome) failed to import or install. Run: py -3 -m pip install UnityPy lz4 pycryptodome");
         if (low.Contains("microsoft.netcore.app") || low.Contains("you must install .net") || low.Contains("-2147450730"))
