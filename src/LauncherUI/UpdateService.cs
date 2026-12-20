@@ -14,10 +14,10 @@ namespace BlackBeaconLauncher;
 
 internal static class UpdateService
 {
-    public const string RepoSlug = "KoDPlayz/Monolith-WinHost";
-    public const string RepoUrl = "https://github.com/KoDPlayz/Monolith-WinHost";
-    public const string ReleasesUrl = "https://github.com/KoDPlayz/Monolith-WinHost/releases/latest";
-    public const string ManifestUrl = "https://github.com/KoDPlayz/Monolith-WinHost/releases/latest/download/manifest.json";
+    public const string RepoSlug = "Arke12917/Monolith-WinHost";
+    public const string RepoUrl = "https://github.com/Arke12917/Monolith-WinHost";
+    public const string ReleasesUrl = "https://github.com/Arke12917/Monolith-WinHost/releases/latest";
+    public const string ManifestUrl = "https://github.com/Arke12917/Monolith-WinHost/releases/latest/download/manifest.json";
 
     private static readonly HttpClient Http = CreateHttpClient();
 
