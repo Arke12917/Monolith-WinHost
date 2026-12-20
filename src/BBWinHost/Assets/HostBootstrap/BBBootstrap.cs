@@ -3491,12 +3491,91 @@ _G._bb_check_prologue_auto_interact = function()
     end
   end
 end
+local _bb_combat_pack = table.pack or function(...) return { n = select('#', ...), ... } end
+local _bb_combat_unpack = table.unpack or unpack
+local function _bb_guard_magic_mgr(m)
+  if type(m) ~= 'table' or rawget(m, '_bb_combat_removal_guarded') then return end
+  local update = rawget(m, '_update_remove_magics')
+  local remove = rawget(m, 'remove_magics_by_skill_id')
+  if type(update) ~= 'function' or type(remove) ~= 'function' then return end
+  rawset(m, '_bb_combat_removal_guarded', true)
+  m.remove_magics_by_skill_id = function(self, ...)
+    if type(self) == 'table' and rawget(self, '_bb_combat_remove_active') then
+      local queue = rawget(self, '_bb_combat_remove_queue') or {}
+      rawset(self, '_bb_combat_remove_queue', queue)
+      table.insert(queue, _bb_combat_pack(...))
+      return
+    end
+    return remove(self, ...)
+  end
+  m._update_remove_magics = function(self, ...)
+    if type(self) ~= 'table' or rawget(self, '_bb_combat_remove_active') then
+      return update(self, ...)
+    end
+    rawset(self, '_bb_combat_remove_active', true)
+    local result = _bb_combat_pack(pcall(update, self, ...))
+    rawset(self, '_bb_combat_remove_active', nil)
+    local queue = rawget(self, '_bb_combat_remove_queue')
+    rawset(self, '_bb_combat_remove_queue', nil)
+    if queue then
+      for _, args in ipairs(queue) do
+        local ok, err = pcall(remove, self, _bb_combat_unpack(args, 1, args.n))
+        if not ok then
+          CS.UnityEngine.Debug.LogWarning('[BBHost-Combat] Deferred magic removal failed: ' .. tostring(err))
+        end
+      end
+    end
+    if not result[1] then
+      local err = tostring(result[2])
+      if string.find(err, [[invalid key to 'next']], 1, true) then
+        if not rawget(m, '_bb_combat_next_error_logged') then
+          rawset(m, '_bb_combat_next_error_logged', true)
+          CS.UnityEngine.Debug.LogWarning('[BBHost-Combat] Recovered invalid magic-removal iterator: ' .. err)
+        end
+        return
+      end
+      error(result[2], 0)
+    end
+    return _bb_combat_unpack(result, 2, result.n)
+  end
+end
+local function _bb_guard_scene_collider(m)
+  if type(m) ~= 'table' or rawget(m, '_bb_combat_collider_guarded') then return end
+  local update = rawget(m, '_update_collider')
+  if type(update) ~= 'function' then return end
+  rawset(m, '_bb_combat_collider_guarded', true)
+  m._update_collider = function(self, ...)
+    local result = _bb_combat_pack(pcall(update, self, ...))
+    if result[1] then return _bb_combat_unpack(result, 2, result.n) end
+    local err = tostring(result[2])
+    if string.find(err, 'nil value', 1, true) and string.find(err, [[local 'info']], 1, true) then
+      if not rawget(m, '_bb_combat_collider_error_logged') then
+        rawset(m, '_bb_combat_collider_error_logged', true)
+        CS.UnityEngine.Debug.LogWarning('[BBHost-Combat] Skipped stale collider entry: ' .. err)
+      end
+      return
+    end
+    error(result[2], 0)
+  end
+end
+local function _bb_guard_combat_module(modname, m)
+  _bb_guard_magic_mgr(m)
+  _bb_guard_scene_collider(m)
+end
+if package and type(package.loaded) == 'table' then
+  pcall(function()
+    for _, loaded in pairs(package.loaded) do
+      pcall(_bb_guard_combat_module, nil, loaded)
+    end
+  end)
+end
 _bb_guard_level_end_diag(nil, nil)
 if not _G._bb_req_guarded and _G.require then
   _G._bb_req_guarded = true
   local orig_req = _G.require
   _G.require = function(modname)
     local res = orig_req(modname)
+    pcall(_bb_guard_combat_module, modname, res)
     if modname == 'uimodule.graphic_guide.graphic_guide_main' then
       _bb_guard_graphic_guide(res)
     elseif modname == 'uimodule.guide.ui_finger_guide' then
