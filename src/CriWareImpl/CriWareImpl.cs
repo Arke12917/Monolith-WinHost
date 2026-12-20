@@ -158,6 +158,31 @@ namespace CriWareRuntime
         private static extern void criAtomExPlayer_UpdateAll(IntPtr player);
 
         [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetAisacControlByName(IntPtr player, string control_name, float control_value);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetAisacControlById(IntPtr player, uint control_id, float control_value);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetBusSendLevelByName(IntPtr player, string bus_name, float level);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetBusSendLevel(IntPtr player, int bus_id, float level);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetBusSendLevelOffsetByName(IntPtr player, string bus_name, float level_offset);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetBusSendLevelOffset(IntPtr player, int bus_id, float level_offset);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayback_SetNextBlockIndex(uint id, uint index);
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_SetSelectorLabel(IntPtr player, string selector, string label);
+
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern void criAtomExPlayer_ClearSelectorLabels(IntPtr player);
+        [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
         private static extern void criAtomExPlayer_SetData(IntPtr player, IntPtr buffer, int size);
 
         [DllImport(PluginName, CallingConvention = CallingConvention.Cdecl)]
@@ -204,6 +229,10 @@ namespace CriWareRuntime
             public bool Loop = false;
             public string CueSheet = "";
             public string CueName = "";
+            // Playback id of the last Play on this source, used by SwitchBlock; 0xFFFFFFFF while nothing has played.
+            public uint Playback = 0xFFFFFFFF;
+            // Last value set through CustomSetAisacControl per control name, returned by CustomGetAisacValue (the game's recordAisacValue).
+            public readonly Dictionary<string, float> RecordedAisac = new Dictionary<string, float>();
         }
 
         public static void ProbeAndInit()
@@ -589,6 +618,7 @@ namespace CriWareRuntime
                     criAtomExPlayer_SetVolume(st.Player, st.Volume);
                     criAtomExPlayer_SetPitch(st.Player, st.Pitch);
                     uint pbId = criAtomExPlayer_Start(st.Player);
+                    st.Playback = pbId;
                     criAtomExPlayer_UpdateAll(st.Player);
                     if (_playLogCount < 15 || (st.CueSheet != null && st.CueSheet.IndexOf("StoryCast", StringComparison.OrdinalIgnoreCase) >= 0))
                     {
@@ -622,6 +652,124 @@ namespace CriWareRuntime
             }
         }
 
+        // Sets a selector label on a source's player so a playing cue switches variant (the game flips its music between idle and battle this way).
+        // src is the CriAtomSource, selector the CRI selector name, label the label to select. Without this the stubbed SwitchLabel does nothing and the battle variant never plays.
+        public static void SourceSwitchLabel(object src, string selector, string label)
+        {
+            var st = GetOrCreateSourceState(src);
+            if (st != null && st.Player != IntPtr.Zero)
+            {
+                try { criAtomExPlayer_SetSelectorLabel(st.Player, selector, label); criAtomExPlayer_UpdateAll(st.Player); } catch { }
+            }
+        }
+
+        // Removes every selector label from a source's player so the cue plays its default variant again.
+        // src is the CriAtomSource. Counterpart of SourceSwitchLabel.
+        public static void SourceClearLabel(object src)
+        {
+            var st = GetOrCreateSourceState(src);
+            if (st != null && st.Player != IntPtr.Zero)
+            {
+                try { criAtomExPlayer_ClearSelectorLabels(st.Player); criAtomExPlayer_UpdateAll(st.Player); } catch { }
+            }
+        }
+        // Sets an AISAC control (a runtime parameter curve such as a low-pass or ducking) by name on a source's player and applies it to what is playing.
+        // src is the CriAtomSource, controlName the AISAC control name, value its 0..1 value. The game uses it to shape music (space-time change) and sound.
+        public static void SourceSetAisacControlByName(object src, string controlName, float value)
+        {
+            var st = GetOrCreateSourceState(src);
+            if (st != null && st.Player != IntPtr.Zero)
+            {
+                try { criAtomExPlayer_SetAisacControlByName(st.Player, controlName, value); criAtomExPlayer_UpdateAll(st.Player); } catch { }
+            }
+        }
+
+        // Same as SourceSetAisacControlByName but addressed by the numeric control id.
+        // src is the CriAtomSource, controlId the AISAC control id, value its 0..1 value.
+        public static void SourceSetAisacControlById(object src, uint controlId, float value)
+        {
+            var st = GetOrCreateSourceState(src);
+            if (st != null && st.Player != IntPtr.Zero)
+            {
+                try { criAtomExPlayer_SetAisacControlById(st.Player, controlId, value); criAtomExPlayer_UpdateAll(st.Player); } catch { }
+            }
+        }
+
+        // The game's CustomSetAisacControl: sets the AISAC control and remembers the value so CustomGetAisacValue can read it back for fades.
+        // src is the CriAtomSource, controlName the AISAC control name, value its 0..1 value.
+        public static void SourceCustomSetAisacControl(object src, string controlName, float value)
+        {
+            var st = GetOrCreateSourceState(src);
+            if (st == null) return;
+            if (controlName != null) st.RecordedAisac[controlName] = value;
+            SourceSetAisacControlByName(src, controlName, value);
+        }
+
+        // The game's CustomGetAisacValue: the last value stored by CustomSetAisacControl, or 0 when none was set.
+        // src is the CriAtomSource, controlName the AISAC control name.
+        public static float SourceCustomGetAisacValue(object src, string controlName)
+        {
+            var st = GetOrCreateSourceState(src);
+            float v;
+            if (st != null && controlName != null && st.RecordedAisac.TryGetValue(controlName, out v)) return v;
+            return 0f;
+        }
+
+        // Sets how much of a source's sound goes to a named effect bus (the game sends sounds to its reverb buses this way) and applies it to what is playing.
+        // src is the CriAtomSource, busName the bus name, level the send level 0..1.
+        public static void SourceSetBusSendLevelByName(object src, string busName, float level)
+        {
+            var st = GetOrCreateSourceState(src);
+            if (st != null && st.Player != IntPtr.Zero)
+            {
+                try { criAtomExPlayer_SetBusSendLevelByName(st.Player, busName, level); criAtomExPlayer_UpdateAll(st.Player); } catch { }
+            }
+        }
+
+        // Same as SourceSetBusSendLevelByName but addressed by bus index.
+        // src is the CriAtomSource, busId the bus index, level the send level 0..1.
+        public static void SourceSetBusSendLevelById(object src, int busId, float level)
+        {
+            var st = GetOrCreateSourceState(src);
+            if (st != null && st.Player != IntPtr.Zero)
+            {
+                try { criAtomExPlayer_SetBusSendLevel(st.Player, busId, level); criAtomExPlayer_UpdateAll(st.Player); } catch { }
+            }
+        }
+
+        // Adds an offset to a source's send level for a named effect bus. The game does not call it today; wired so the whole CriAtomSource API behaves.
+        // src is the CriAtomSource, busName the bus name, levelOffset the amount added to the send level.
+        public static void SourceSetBusSendLevelOffsetByName(object src, string busName, float levelOffset)
+        {
+            var st = GetOrCreateSourceState(src);
+            if (st != null && st.Player != IntPtr.Zero)
+            {
+                try { criAtomExPlayer_SetBusSendLevelOffsetByName(st.Player, busName, levelOffset); criAtomExPlayer_UpdateAll(st.Player); } catch { }
+            }
+        }
+
+        // Same as SourceSetBusSendLevelOffsetByName but addressed by bus index.
+        // src is the CriAtomSource, busId the bus index, levelOffset the amount added to the send level.
+        public static void SourceSetBusSendLevelOffsetById(object src, int busId, float levelOffset)
+        {
+            var st = GetOrCreateSourceState(src);
+            if (st != null && st.Player != IntPtr.Zero)
+            {
+                try { criAtomExPlayer_SetBusSendLevelOffset(st.Player, busId, levelOffset); criAtomExPlayer_UpdateAll(st.Player); } catch { }
+            }
+        }
+
+        // The game's SwitchBlock: moves a block-sequence cue (story/scene music made of numbered blocks) to the given block.
+        // src is the CriAtomSource, cueNameParam the cue the caller already checked is playing (unused here), id the block index.
+        // The original body is not available, so this is the standard CRI "next block" call on the source's last playback.
+        public static void SourceSwitchBlock(object src, string cueNameParam, int id)
+        {
+            var st = GetOrCreateSourceState(src);
+            if (st != null && st.Playback != 0xFFFFFFFF && id >= 0)
+            {
+                try { criAtomExPlayback_SetNextBlockIndex(st.Playback, (uint)id); } catch { }
+            }
+        }
         public static void SourceSetVolume(object src, float volume)
         {
             var st = GetOrCreateSourceState(src);

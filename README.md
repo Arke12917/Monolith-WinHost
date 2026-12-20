@@ -4,13 +4,13 @@ Native Windows x64 Unity host, patcher, and auto-updating launcher for **Black B
 
 > **Testing Phase:** This project is still in an active testing phase, so expect bugs and rough edges. If you run into any issues, please report them on the [GitHub Issues](https://github.com/KoDPlayz/Monolith-WinHost/issues) page (include a screenshot and your `player.log` if possible).
 
-> **GPU Compatibility Notice:** **AMD GPUs and AMD iGPUs are NOT supported for now.** The Windows host currently requires an **NVIDIA GPU** (AMD's Windows OpenGL drivers do not expose the OpenGL ES 3 context required by the build and fail at `InitializeEngineGraphics`). I will add support for AMD GPUs in a future update.
+> **GPU Compatibility Notice:** **NVIDIA** is the reference GPU. **AMD** now works through a bundled OpenGL wrapper (`opengl32.dll` next to `BBWinHost.exe`, source in `src/GlProxy`) that works around the AMD driver's differences (a multisampled render-to-texture extension the game cannot use, missing ETC2/EAC texture reporting and sRGB back-buffer handling). It was verified on one Radeon RX 6950 XT only; AMD iGPUs are untested. The wrapper detects the GPU vendor and does nothing on non-AMD drivers, so NVIDIA behaves as before. **Intel** GPUs are untested. To force the workarounds on or off for testing, set the environment variable `BB_GL_WORKAROUNDS` to `on` or `off` before starting the game.
 
 ---
 
 ## Prerequisites
 
-1. **Windows 10 / 11 (x64)** with an **NVIDIA GPU** *(AMD GPUs/iGPUs are not supported for now)*
+1. **Windows 10 / 11 (x64)** with an **NVIDIA** or **AMD** GPU *(AMD verified on one Radeon RX 6950 XT; Intel untested)*
 2. **Cerulean Eternity v1.0.0** — download the patched APK and game data from:
    **https://github.com/Arke12917/Cerulean-Eternity/releases/tag/v1.0.0**
 3. **Windows x64 CRIWARE DLLs** *(optional — required for audio and `.usm` video)*:
@@ -83,6 +83,6 @@ After initial setup, **`BlackBeaconLauncher.exe`** automatically checks GitHub R
 
 ## Repository Layout
 
-- `src/` — Source code for `BBWinHost` (`BBBootstrap.cs`), `CriWareImpl`, `CriWarePatcher`, `WinPatcher`, `LauncherUI`, `SetupExtractor`, `PathfindingZipShim`, and `xLua` Windows C shims
-- `runtime/` — Clean Unity `2021.3.29f1` host player (`BBWinHost.exe`, `xlua.dll`, Unity engine/BCL DLLs, `HostBootstrap.dll`, `CriWareImpl.dll`)
+- `src/` — Source code for `BBWinHost` (`BBBootstrap.cs`), `CriWareImpl`, `CriWarePatcher`, `WinPatcher`, `LauncherUI`, `SetupExtractor`, `PathfindingZipShim`, `InputShim` + `InputShimPatcher` (gamepad / menu-mouse support, wired into the Unity input stub), `GlProxy` (OpenGL wrapper for AMD drivers), and `xLua` Windows C shims
+- `runtime/` — Clean Unity `2021.3.29f1` host player (`BBWinHost.exe`, `xlua.dll`, Unity engine/BCL DLLs, `HostBootstrap.dll`, `CriWareImpl.dll`, `InputShim.dll`, the patched `Unity.InputSystem.dll`, and the `opengl32.dll` GL wrapper). The three input / GL binaries are built from `src/InputShim`, `src/InputShimPatcher` and `src/GlProxy` and committed prebuilt, like `HostBootstrap.dll`; both the full installer and the launcher patch zip copy them from `runtime/`, so no extra build step runs on the player's machine
 - `scripts/` — `install.py`, `bulk_repack_win64.py`, `inject_managed.py`, `migrate_tagmanager.py`, `sync_rendering_settings.py`, `build_standalone_installer.ps1`, `build_release_patch.ps1`, `audit_public.py`

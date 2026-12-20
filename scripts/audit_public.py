@@ -6,12 +6,13 @@ ap.add_argument("--root", default=os.path.abspath(os.path.join(os.path.dirname(_
 ROOT = os.path.abspath(ap.parse_args().root)
 
 FORBIDDEN_EXTS = {".ab", ".apk", ".acb", ".awb", ".acf", ".usm", ".mp4", ".log"}
+# DOTweenPro.dll and DOTweenPro.Scripts.dll are not listed: runtime/ ships our own clean-room replacements under those names (source in tools/DOTweenPro),
+# not the vendor assemblies, so the names alone no longer mean a copied binary.
 FORBIDDEN_FILES = {
     "cri_ware_unity.dll", "cri_mana_vpx.dll",
     "assembly-csharp.dll", "assembly-csharp-firstpass.dll",
     "8_assembly-csharp.dll", "3_gameupdate.dll", "gameupdate.dll",
     "criware.dll",
-    "dotweenpro.dll", "dotweenpro.scripts.dll",
     "spine-unity.dll", "astarpathfindingproject.dll", "xcharts.runtime.dll",
     "bakeryruntimeassembly.dll", "meshbakercore.dll", "thinkinganalytics.dll",
     "thinkingsdk.dll", "uwawrapper_android.dll", "uwashared.dll",

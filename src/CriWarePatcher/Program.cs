@@ -182,6 +182,17 @@ namespace CriWarePatcher
             var srcSetLoopRef = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceSetLoop"));
             var srcGetStatusRef = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceGetStatus"));
             var srcGetPlayerRef = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceGetPlayer"));
+            var srcSwitchLabelRef = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceSwitchLabel"));
+            var srcClearLabelRef = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceClearLabel"));
+            var refSourceSetAisacControlByName = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceSetAisacControlByName"));
+            var refSourceSetAisacControlById = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceSetAisacControlById"));
+            var refSourceCustomSetAisacControl = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceCustomSetAisacControl"));
+            var refSourceCustomGetAisacValue = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceCustomGetAisacValue"));
+            var refSourceSetBusSendLevelByName = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceSetBusSendLevelByName"));
+            var refSourceSetBusSendLevelById = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceSetBusSendLevelById"));
+            var refSourceSetBusSendLevelOffsetByName = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceSetBusSendLevelOffsetByName"));
+            var refSourceSetBusSendLevelOffsetById = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceSetBusSendLevelOffsetById"));
+            var refSourceSwitchBlock = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "SourceSwitchBlock"));
             var plSetVolRef = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "PlayerSetVolume"));
             var plSetPitchRef = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "PlayerSetPitch"));
             var plStartRef = asm.MainModule.ImportReference(implType.Methods.First(x => x.Name == "PlayerStart"));
@@ -418,6 +429,49 @@ namespace CriWarePatcher
                     il.Emit(OpCodes.Call, srcVolRef);
                     il.Emit(OpCodes.Ret);
                 }
+                // SwitchLabel(selector, label) / ClearLabel() are empty stubs in the reconstructed CriWare.dll; route them to the real selector-label calls (idle -> battle music).
+                var switchLabelM = srcType.Methods.FirstOrDefault(m => m.Name == "SwitchLabel" && m.Parameters.Count == 2 && m.HasBody);
+                if (switchLabelM != null)
+                {
+                    var il = switchLabelM.Body.GetILProcessor();
+                    switchLabelM.Body.Instructions.Clear();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldarg_1);
+                    il.Emit(OpCodes.Ldarg_2);
+                    il.Emit(OpCodes.Call, srcSwitchLabelRef);
+                    il.Emit(OpCodes.Ret);
+                }
+                var clearLabelM = srcType.Methods.FirstOrDefault(m => m.Name == "ClearLabel" && m.Parameters.Count == 0 && m.HasBody);
+                if (clearLabelM != null)
+                {
+                    var il = clearLabelM.Body.GetILProcessor();
+                    clearLabelM.Body.Instructions.Clear();
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Call, srcClearLabelRef);
+                    il.Emit(OpCodes.Ret);
+                }
+                // The rest of the empty CriAtomSource stubs: AISAC controls, effect-bus send levels and block switching. Each forwards its arguments to the matching CriWareImpl method.
+                // ptype selects the overload by its first parameter type (null = any), count is the parameter count.
+                void WireStub(string mname, int count, string ptype, MethodReference target)
+                {
+                    var sm = srcType.Methods.FirstOrDefault(m => m.Name == mname && m.Parameters.Count == count && m.HasBody
+                        && (ptype == null || m.Parameters[0].ParameterType.FullName == ptype));
+                    if (sm == null) return;
+                    var il = sm.Body.GetILProcessor();
+                    sm.Body.Instructions.Clear();
+                    for (int i = 0; i <= count; i++) il.Emit(OpCodes.Ldarg, i == 0 ? sm.Body.ThisParameter : sm.Parameters[i - 1]);
+                    il.Emit(OpCodes.Call, target);
+                    il.Emit(OpCodes.Ret);
+                }
+                WireStub("SetAisacControl", 2, "System.String", refSourceSetAisacControlByName);
+                WireStub("SetAisacControl", 2, "System.UInt32", refSourceSetAisacControlById);
+                WireStub("CustomSetAisacControl", 2, null, refSourceCustomSetAisacControl);
+                WireStub("CustomGetAisacValue", 1, null, refSourceCustomGetAisacValue);
+                WireStub("SetBusSendLevel", 2, "System.String", refSourceSetBusSendLevelByName);
+                WireStub("SetBusSendLevel", 2, "System.Int32", refSourceSetBusSendLevelById);
+                WireStub("SetBusSendLevelOffset", 2, "System.String", refSourceSetBusSendLevelOffsetByName);
+                WireStub("SetBusSendLevelOffset", 2, "System.Int32", refSourceSetBusSendLevelOffsetById);
+                WireStub("SwitchBlock", 2, null, refSourceSwitchBlock);
                 void WireGet(string mname, MethodReference target)
                 {
                     var gm = srcType.Methods.FirstOrDefault(m => m.Name == mname && m.Parameters.Count == 0 && m.HasBody);
