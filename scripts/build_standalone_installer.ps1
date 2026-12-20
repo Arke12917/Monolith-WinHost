@@ -79,8 +79,12 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 dotnet publish (Join-Path $RepoRoot "src\SetupExtractor\SetupExtractor.csproj") -c Release -r win-x64 -p:PayloadZip="$PayloadZip" -p:DebugType=None -p:DebugSymbols=false -o $Dist
 if ($LASTEXITCODE -ne 0) { throw "SetupExtractor publish failed" }
 
-Remove-Item $PayloadZip -Force -ErrorAction SilentlyContinue
+# The same payload the Setup exe embeds is kept as the "PC kit": a release asset that other installers (Cerulean Eternity's PC option) download and
+# extract to get a ready launcher folder, with the embedded Python, the patchers and the host runtime, without running this Setup exe.
+$KitZip = Join-Path $Dist "BlackBeacon_PC_Kit.zip"
+Move-Item $PayloadZip $KitZip -Force
 Remove-Item $PyZip -Force -ErrorAction SilentlyContinue
 $SetupExe = Join-Path $Dist "BlackBeacon_PC_Setup.exe"
 $mb = [math]::Round((Get-Item $SetupExe).Length / 1MB, 2)
 Write-Host "DONE! Standalone installer built at: $SetupExe ($mb MB)"
+Write-Host "PC kit for other installers: $KitZip (pass it to build_release_patch.ps1 -KitZip)"

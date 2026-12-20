@@ -2,8 +2,10 @@ import argparse
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 import zipfile
 
@@ -41,6 +43,50 @@ def check_dotnet(tools_dir):
         print("[Installer] Warning: 'dotnet' CLI not found on PATH. Ensure .NET 9 runtime is installed for WinPatcher/CriWarePatcher.")
 
 
+# Seconds one GitHub request may take; the release JSON is tiny and the zip a few MB, so this only trips on a dead connection.
+DOWNLOAD_TIMEOUT_SECONDS = 30
+
+# Name sent as the User-Agent; the GitHub API rejects requests that have none.
+DOWNLOAD_USER_AGENT = "BlackBeaconPublic-Installer"
+
+
+def curl_download(url):
+    """Fetch url with curl.exe and return the body bytes; raises RuntimeError with curl's message on failure.
+
+    curl.exe ships with Windows 10 and 11 and checks certificates against the Windows certificate store through schannel.
+    """
+    try:
+        res = subprocess.run(
+            ["curl.exe", "-fsSL", "--max-time", str(DOWNLOAD_TIMEOUT_SECONDS * 4), "-A", DOWNLOAD_USER_AGENT, url],
+            capture_output=True,
+        )
+    except FileNotFoundError:
+        raise RuntimeError(f"curl.exe is not available to retry the download of {url}")
+    if res.returncode != 0:
+        raise RuntimeError(f"curl.exe could not download {url}: {res.stderr.decode('utf-8', 'replace').strip()}")
+    return res.stdout
+
+
+def download_url(url, dest_path=None):
+    """Fetch url and return the body bytes, also writing them to dest_path when one is given.
+
+    Python's own TLS comes first. When it fails on a certificate or connection error the download is retried with curl.exe. Why: the installer
+    failed with CERTIFICATE_VERIFY_FAILED ("unable to get issuer certificate") on a machine where Windows itself trusted GitHub, and Python
+    only sees the certificates already in the Windows store while curl.exe asks Windows to build the chain.
+    """
+    request = urllib.request.Request(url, headers={"User-Agent": DOWNLOAD_USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:
+            body = resp.read()
+    except (urllib.error.URLError, ssl.SSLError) as ex:
+        print(f"[Installer] Download of {url} failed in Python ({ex}); retrying with curl.exe...")
+        body = curl_download(url)
+    if dest_path:
+        with open(dest_path, "wb") as fp:
+            fp.write(body)
+    return body
+
+
 def ensure_il2cpp_dumper(tools_dir):
     dumper_dir = os.path.join(tools_dir, "Il2CppDumper")
     dumper_exe = os.path.join(dumper_dir, "Il2CppDumper.exe")
@@ -49,12 +95,7 @@ def ensure_il2cpp_dumper(tools_dir):
 
     print("[Installer] Il2CppDumper.exe not found; downloading latest release from GitHub...")
     os.makedirs(dumper_dir, exist_ok=True)
-    req = urllib.request.Request(
-        "https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest",
-        headers={"User-Agent": "BlackBeaconPublic-Installer"},
-    )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        rel = json.loads(resp.read().decode("utf-8"))
+    rel = json.loads(download_url("https://api.github.com/repos/Perfare/Il2CppDumper/releases/latest").decode("utf-8"))
     zip_url = None
     for asset in rel.get("assets", []):
         name = asset.get("name", "").lower()
@@ -77,7 +118,7 @@ def ensure_il2cpp_dumper(tools_dir):
         raise RuntimeError("Could not find Windows zip asset in Il2CppDumper latest release.")
 
     zip_path = os.path.join(dumper_dir, "il2cppdumper.zip")
-    urllib.request.urlretrieve(zip_url, zip_path)
+    download_url(zip_url, zip_path)
     with zipfile.ZipFile(zip_path, "r") as zf:
         zf.extractall(dumper_dir)
     os.remove(zip_path)

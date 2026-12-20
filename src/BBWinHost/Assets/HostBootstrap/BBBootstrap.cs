@@ -1703,9 +1703,6 @@ _G._bb_check_post_cutscene_stuck = function()
       table.insert(fixes, 'restored_Global_camera')
     end
   end
-  if _G._bb_flush_pending_settle and _G._bb_flush_pending_settle() then
-    table.insert(fixes, 'flushed_pending_settle')
-  end
   return table.concat(fixes, ', ')
 end
 
@@ -1862,6 +1859,9 @@ local function _bb_guard_input_mgr(m)
   if m.on_click_escape then
     m._bb_orig_on_click_escape = m.on_click_escape
     m.on_click_escape = function(self, ...)
+      if _G._bb_escape_for_rebind_prompt and _G._bb_escape_for_rebind_prompt() then
+        return true
+      end
       if _G._bb_handle_stage_escape and _G._bb_handle_stage_escape() then
         return
       end
@@ -2082,16 +2082,12 @@ local function _bb_apply_fight_hud(ui_obj)
       ui_obj._bb_hud_applied_3d = true
       CS.UnityEngine.Debug.Log('[BBHost-HUD] Applied 3D View HUD')
     end
-  else
+  elseif ui_obj._bb_hud_applied_3d == true then
+    -- Only undo what the 3D HUD changed. The skill buttons' own geometry is NOT restored from the cache: it was taken before the saved
+    -- battle-button layout loaded, so writing it back would overwrite the player's layout. The game re-applies the layout below.
     for bname, orig in pairs(ui_obj._bb_hud_orig) do
       local go = ui_obj.v_uiobjects[bname]
       if go then
-        local rt = go:GetComponent(typeof(CS.UnityEngine.RectTransform))
-        rt.anchorMin = orig.amin
-        rt.anchorMax = orig.amax
-        rt.pivot = orig.pivot
-        rt.anchoredPosition = orig.apos
-        rt.localScale = orig.scale
         local pct, bg, txtComp = _bb_find_pctouch_info(go)
         if pct then
           local pctRt = pct:GetComponent(typeof(CS.UnityEngine.RectTransform))
@@ -2116,6 +2112,9 @@ local function _bb_apply_fight_hud(ui_obj)
           end
         end
       end
+    end
+    if ui_obj.load_setting_layout then
+      pcall(function() ui_obj:load_setting_layout() end)
     end
     if BattleSettingMgr and BattleSettingMgr._update_input_setting then
       pcall(function() BattleSettingMgr:_update_input_setting() end)
@@ -2232,92 +2231,6 @@ local function _bb_guard_level_end_diag(modname, m)
   local function log_le(msg)
     CS.UnityEngine.Debug.Log('[BBHost-LevelEndDiag] ' .. tostring(msg))
   end
-  local native_maze_subrooms = {
-    ['101503'] = true, ['101504'] = true, ['101505'] = true, ['101506'] = true,
-    ['102306'] = true, ['102307'] = true, ['102308'] = true,
-  }
-  local function is_native_maze_subroom(rid)
-    return native_maze_subrooms[tostring(rid)] == true
-  end
-  if not _G._bb_flush_pending_settle then
-    _G._bb_flush_pending_settle = function()
-      local p = _G._bb_pending_settle
-      if not p then return false end
-      if StoryMgr and StoryMgr.is_playing_story and StoryMgr:is_playing_story() then return false end
-      if TimeLineSeqPlayer and TimeLineSeqPlayer.IS_PLAY_TIMELINE then return false end
-      _G._bb_pending_settle = nil
-      pcall(function()
-        if UIMgr and UIMgr.try_get_loaded_ui then
-          local us = UIMgr:try_get_loaded_ui('uistory')
-          if us and us.v_uiobjects and us.v_uiobjects.DestroyBg then
-            us.v_uiobjects.DestroyBg:SetActiveEx(false)
-          end
-        end
-        if UIMgr and UIMgr.try_destory_ui then UIMgr:try_destory_ui('uistory') end
-      end)
-      local chapter_id = nil
-      pcall(function()
-        if p.node_cfg and p.node_cfg.EpisodeId and ChapterMgr and ChapterMgr.get_chapter_by_episode then
-          local ch = ChapterMgr:get_chapter_by_episode(p.node_cfg.EpisodeId)
-          if ch then chapter_id = ch.Id end
-        end
-      end)
-      if TowerMgr and TowerMgr.long_chapter_exit then
-        log_le('Calling TowerMgr:long_chapter_exit(true, quit_cb, false) for replay node=' .. tostring(p.node_cfg and p.node_cfg.Id) .. ' chapter=' .. tostring(chapter_id))
-        local quit_cb = function()
-          log_le('long_chapter_exit quit_cb invoked; entering main scene chapter=' .. tostring(chapter_id))
-          pcall(function()
-            if chapter_id and UIMgr and UIMgr.set_main_scene_after_load_ui then
-              UIMgr:set_main_scene_after_load_ui('ui_chapter_detail', chapter_id)
-            end
-            if Global and Global.scene_mgr and Global.scene_mgr.on_enter_main_scene then
-              Global.scene_mgr:on_enter_main_scene()
-            end
-            if UIMgr and UIMgr.revert_cache_ui then
-              UIMgr:revert_cache_ui()
-            end
-          end)
-        end
-        local ok_ex, err_ex = pcall(function() TowerMgr:long_chapter_exit(true, quit_cb, false) end)
-        if not ok_ex then
-          log_le('TowerMgr:long_chapter_exit ERR: ' .. tostring(err_ex))
-          return false
-        end
-        return true
-      end
-      return false
-    end
-  end
-  if not _G._bb_check_pending_fight_end then
-    _G._bb_check_pending_fight_end = function()
-      local p = _G._bb_pending_fight_end
-      if not p then return false end
-      if is_native_maze_subroom(p.room_id) then
-        _G._bb_pending_fight_end = nil
-        log_le('Skipping gs2c_fight_end watchdog for native maze sub-room=' .. tostring(p.room_id))
-        return true
-      end
-      if os.clock() < p.deadline then return false end
-      _G._bb_pending_fight_end = nil
-      pcall(function()
-        local sl = SceneMgr and SceneMgr.get_scene_logic and SceneMgr:get_scene_logic()
-        local rm = (sl and sl.v_room) or (TowerMgr and TowerMgr.get_cur_room and TowerMgr:get_cur_room())
-        local cur_rid = rm and rm.v_room_id
-        local is_fe = false
-        if rm then
-          if rm.is_fight_end then is_fe = rm:is_fight_end() else is_fe = (rm.v_is_fight_end == true) end
-        end
-        if sl and rm and cur_rid ~= nil and cur_rid == p.room_id and not is_fe then
-          log_le(string.format('Server gs2c_fight_end timed out (2.0s) for room=%s; invoking SceneLogic:fight_end(true) locally', tostring(cur_rid)))
-          local ok_fe, err_fe = pcall(function() sl:fight_end(true) end)
-          if not ok_fe then
-            log_le('Local SceneLogic:fight_end(true) ERR: ' .. tostring(err_fe))
-          end
-        end
-      end)
-      return true
-    end
-  end
   if (modname == 'gamelogic.story_mgr.story_mgr' or StoryMgr) and not _G._bb_led_story then
     local sm = (type(m) == 'table' and m) or StoryMgr
     if type(sm) == 'table' and sm.on_end then
@@ -2413,7 +2326,6 @@ local function _bb_guard_level_end_diag(modname, m)
           _G._bb_story_1000007_completed = true
           log_le('Recorded StoryMgr.on_end completion id=1000007')
         end
-        if _G._bb_flush_pending_settle then pcall(_G._bb_flush_pending_settle) end
         return r
       end
     end
@@ -2427,7 +2339,6 @@ local function _bb_guard_level_end_diag(modname, m)
         log_le(string.format('TimeLineSeqPlayer.stop is_skip=%s force=%s playing=%s needFadeOut=%s',
           tostring(is_skip), tostring(force), tostring(tl.PLAYING_TIMLINE), tostring(tl.need_fade_out)))
         local r = orig_stop(is_skip, force, ...)
-        if _G._bb_flush_pending_settle then pcall(_G._bb_flush_pending_settle) end
         return r
       end
     end
@@ -2469,22 +2380,6 @@ local function _bb_guard_level_end_diag(modname, m)
         if ms == 'on_story_end' or ms == 'on_timeline_end' or ms == 'on_timeline_start' or ms == 'fight_end' or ms == 'pass_room' or (self and self.v_fs_connect_lost) then
           local has_ex = TowerMgr and TowerMgr.get_has_exist and TowerMgr:get_has_exist()
           local a1, a2, a3 = ...
-          if ms == 'fight_end' and a1 == true then
-            pcall(function()
-              local sl = self and self.get_scene_logic and self:get_scene_logic()
-              local rm = (sl and sl.v_room) or (TowerMgr and TowerMgr.get_cur_room and TowerMgr:get_cur_room())
-              local rid = rm and rm.v_room_id
-              if rid ~= nil then
-                if is_native_maze_subroom(rid) then
-                  _G._bb_pending_fight_end = nil
-                  log_le('Skipping gs2c_fight_end watchdog for native maze sub-room=' .. tostring(rid))
-                else
-                  _G._bb_pending_fight_end = { room_id = rid, is_win = true, deadline = os.clock() + 2.0 }
-                  log_le(string.format('Armed gs2c_fight_end watchdog for room=%s (2.0s)', tostring(rid)))
-                end
-              end
-            end)
-          end
           log_le(string.format('c2gs_call_scene method=%s args=(%s,%s,%s) fsLost=%s hasExist=%s',
             ms, tostring(a1), tostring(a2), tostring(a3), tostring(self and self.v_fs_connect_lost), tostring(has_ex)))
         end
@@ -2535,22 +2430,6 @@ local function _bb_guard_level_end_diag(modname, m)
           return orig_utp(self, data, ...)
         end
       end
-      if tm.change_to_next_node_id then
-        local orig_ctn = tm.change_to_next_node_id
-        tm.change_to_next_node_id = function(self, result_list, node_cfg, ...)
-          local r = orig_ctn(self, result_list, node_cfg, ...)
-          local nid = type(node_cfg) == 'table' and node_cfg.Id or nil
-          local first_save = nid and ChapterMgr and ChapterMgr.check_node_is_first_save_suc and ChapterMgr:check_node_is_first_save_suc(nid)
-          log_le(string.format('TowerMgr.change_to_next_node_id node=%s firstSave=%s', tostring(nid), tostring(first_save)))
-          if nid and not first_save then
-            _G._bb_pending_settle = { result_list = result_list, node_cfg = node_cfg }
-            if not _G._bb_flush_pending_settle() then
-              log_le('Deferred replay settlement until cutscene/timeline ends node=' .. tostring(nid))
-            end
-          end
-          return r
-        end
-      end
     end
   end
   local sl_mod = (modname == 'manager.scene.scene_logic' and m) or (package and package.loaded and package.loaded['manager.scene.scene_logic'])
@@ -2558,7 +2437,6 @@ local function _bb_guard_level_end_diag(modname, m)
     sl_mod._bb_led_sl = true
     local orig_fe = sl_mod.fight_end
     sl_mod.fight_end = function(self, is_win, ...)
-      _G._bb_pending_fight_end = nil
       local sid = StoryMgr and StoryMgr.get_cur_play_story_id and StoryMgr:get_cur_play_story_id()
       local is_ss = sid and StoryMgr and StoryMgr.check_story_is_settle_story and StoryMgr:check_story_is_settle_story(sid)
       log_le(string.format('SceneLogic.fight_end is_win=%s cur_story=%s is_settle_story=%s', tostring(is_win), tostring(sid), tostring(is_ss)))
@@ -2664,34 +2542,27 @@ local function _bb_guard_level_end_diag(modname, m)
     rm_mod._bb_led_rm = true
     local orig_rofe = rm_mod.on_fight_end
     rm_mod.on_fight_end = function(self, is_win, ...)
-      _G._bb_pending_fight_end = nil
-      local rid = self and self.v_room_id
-      local ft = TowerMgr and TowerMgr.get_fight_type and TowerMgr:get_fight_type()
-      local nid = TowerMgr and TowerMgr.get_cur_node_id and TowerMgr:get_cur_node_id()
-      local is_end = self and self.v_tower and self.v_tower.is_end_room and self.v_tower:is_end_room()
-      local ncfg = nid and ShareRes and ShareRes.get_chapter_node_cfg and ShareRes.get_chapter_node_cfg(nid)
-      local lrid = type(ncfg) == 'table' and ncfg.LastRoomId or 'nil'
-      local frid = type(ncfg) == 'table' and ncfg.FirstRoomId or 'nil'
-      local rcfg = self and self.v_tower and self.v_tower.get_room_cfg and self.v_tower:get_room_cfg()
-      local edir = type(rcfg) == 'table' and rcfg.EndDir or 'nil'
-      local rnum = self and self.v_tower and self.v_tower.v_room_num or 'nil'
-      local pass_all = self and self.v_tower and self.v_tower.check_pass_all_room and self.v_tower:check_pass_all_room()
-      log_le(string.format('Room.on_fight_end is_win=%s room=%s rnum=%s fightType=%s node=%s first=%s last=%s endDir=%s isEnd=%s passAll=%s',
-        tostring(is_win), tostring(rid), tostring(rnum), tostring(ft), tostring(nid), tostring(frid), tostring(lrid), tostring(edir), tostring(is_end), tostring(pass_all)))
+      pcall(function()
+        local rid = self and self.v_room_id
+        local ft = TowerMgr and TowerMgr.get_fight_type and TowerMgr:get_fight_type()
+        local nid = TowerMgr and TowerMgr.get_cur_node_id and TowerMgr:get_cur_node_id()
+        local is_end = self and self.v_tower and self.v_tower.is_end_room and self.v_tower:is_end_room()
+        local ncfg = nid and ShareRes and ShareRes.get_chapter_node_cfg and ShareRes.get_chapter_node_cfg(nid)
+        local lrid = type(ncfg) == 'table' and ncfg.LastRoomId or 'nil'
+        local frid = type(ncfg) == 'table' and ncfg.FirstRoomId or 'nil'
+        local rcfg = self and self.v_tower and self.v_tower.get_room_cfg and self.v_tower:get_room_cfg()
+        local edir = type(rcfg) == 'table' and rcfg.EndDir or 'nil'
+        local rnum = self and self.v_tower and self.v_tower.v_room_num or 'nil'
+        local pass_all = self and self.v_tower and self.v_tower.check_pass_all_room and self.v_tower:check_pass_all_room()
+        log_le(string.format('Room.on_fight_end is_win=%s room=%s rnum=%s fightType=%s node=%s first=%s last=%s endDir=%s isEnd=%s passAll=%s',
+          tostring(is_win), tostring(rid), tostring(rnum), tostring(ft), tostring(nid), tostring(frid), tostring(lrid), tostring(edir), tostring(is_end), tostring(pass_all)))
+      end)
       local ret = orig_rofe(self, is_win, ...)
-      if is_win and not is_end and ft == 10 and rid ~= nil and rid == lrid and self.check_auto_tp_next_floor then
-        log_le(string.format('Room.on_fight_end forcing check_auto_tp_next_floor for LONG_CHAPTER LastRoomId=%s node=%s', tostring(rid), tostring(nid)))
-        local ok_tp, err_tp = pcall(function() self:check_auto_tp_next_floor() end)
-        if not ok_tp then
-          log_le('Room.on_fight_end check_auto_tp_next_floor ERR: ' .. tostring(err_tp))
-        end
-      end
       return ret
     end
     if rm_mod.check_auto_tp_next_floor then
       local orig_cat = rm_mod.check_auto_tp_next_floor
       rm_mod.check_auto_tp_next_floor = function(self, ...)
-        local ft = TowerMgr and TowerMgr.get_fight_type and TowerMgr:get_fight_type()
         local nid = TowerMgr and TowerMgr.get_cur_node_id and TowerMgr:get_cur_node_id()
         local cfg = nid and ShareRes and ShareRes.get_chapter_node_cfg and ShareRes.get_chapter_node_cfg(nid)
         local last_id = type(cfg) == 'table' and cfg.LastRoomId or 'nil'
@@ -2701,12 +2572,6 @@ local function _bb_guard_level_end_diag(modname, m)
         local ok_cat, res_cat = pcall(orig_cat, self, ...)
         if not ok_cat then
           log_le('Room.check_auto_tp_next_floor ERR: ' .. tostring(res_cat))
-        end
-        if ft == 10 and self and self.v_room_id ~= nil and self.v_room_id == last_id and not first_save and type(cfg) == 'table' and not _G._bb_pending_settle then
-          _G._bb_pending_settle = { result_list = nil, node_cfg = cfg }
-          if not _G._bb_flush_pending_settle() then
-            log_le('Queued replay settlement from check_auto_tp_next_floor node=' .. tostring(nid))
-          end
         end
         if ok_cat then return res_cat end
       end
@@ -2752,7 +2617,6 @@ local function _bb_guard_level_end_diag(modname, m)
       if type(ncb_mod[k]) == 'function' then
         local orig_cb = ncb_mod[k]
         ncb_mod[k] = function(...)
-          if k == 'gs2c_fight_end' then _G._bb_pending_fight_end = nil end
           log_le('NotifyCb.' .. k)
           return orig_cb(...)
         end
@@ -2766,7 +2630,6 @@ local function _bb_guard_level_end_diag(modname, m)
       local orig_fn = net_mod.v_notify_pool[k]
       if type(orig_fn) == 'function' then
         net_mod.v_notify_pool[k] = function(data, ...)
-          if k == 'gs2c_fight_end' then _G._bb_pending_fight_end = nil end
           local extra = ''
           if type(data) == 'table' then
             extra = string.format(' is_win=%s node=%s', tostring(data.is_win), tostring(data.node_id))
@@ -3287,10 +3150,293 @@ local function _bb_guard_uiobject(m)
 end
 
 _bb_guard_graphic_guide(package and package.loaded and package.loaded['uimodule.graphic_guide.graphic_guide_main'])
+-- PC exit popup (Esc on a screen with no back button, shown by PlayerMgr:logout on Windows builds). Two problems on this build:
+-- 1) Log Out calls SDKManager:logout() with no callback; with the Hive SDK inactive its confirm popup then does nothing. Without an active SDK login we run the
+--    same path PlayerMgr:logout uses on mobile for that case (popup, then logout_game_server -> c2gs_logout and back to the update/title flow).
+-- 2) The quit-to-desktop label is baked into the prefab in Chinese and no language table has an English string for it, so it is set here.
+-- Kept as a _G field: the guard chunk is close to Lua's 200-local limit.
+_G._bb_guard_exit_tip = function(m)
+  if type(m) ~= 'table' or m._bb_exit_tip_patched then return end
+  m._bb_exit_tip_patched = true
+  local orig_load = m.ui_finish_load
+  m.ui_finish_load = function(self, ...)
+    local r = orig_load and orig_load(self, ...)
+    local ok, err = pcall(function()
+      local btn = self.v_uicompents and self.v_uicompents.BtnExitToLogin_btn
+      if not btn then return end
+      self:set_button_listener(btn, function()
+        if SDKManager and SDKManager:_check_valid() and SDKManager:had_sdk_login() then
+          SDKManager:logout()
+          return
+        end
+        Util.show_notify_popup_message(function()
+          if UIMgr then UIMgr:open_default_ui(true) end
+          PlayerMgr:logout_game_server()
+        end, LanguageMgr:get_code_text('823'), LanguageMgr:get_code_text('138'), LanguageMgr:get_code_text('3'), LanguageMgr:get_code_text('58'), nil, false)
+      end)
+    end)
+    if not ok then CS.UnityEngine.Debug.LogWarning('[BBHost-ExitTip] log out hookup failed: ' .. tostring(err)) end
+    return r
+  end
+  local orig_show = m.ui_on_show
+  m.ui_on_show = function(self, ...)
+    local r = orig_show and orig_show(self, ...)
+    local ok, err = pcall(function()
+      local obj = self.v_uiobjects and self.v_uiobjects.BtnExitToDesktop
+      local txt = obj and obj:GetComponentInChildren(typeof(CS.UnityEngine.UI.Text))
+      if txt then txt.text = 'Quit to Desktop' else CS.UnityEngine.Debug.LogWarning('[BBHost-ExitTip] no Text under BtnExitToDesktop') end
+    end)
+    if not ok then CS.UnityEngine.Debug.LogWarning('[BBHost-ExitTip] label set failed: ' .. tostring(err)) end
+    return r
+  end
+end
+_G._bb_guard_exit_tip(package and package.loaded and package.loaded['uimodule.tip.player_exit_tip'])
+-- Escape while the key-rebind prompt is open, or was closed by that same key press, belongs to the prompt: close it and report the key as handled so the game's own
+-- Escape handler does not also open the PC exit popup on top of it. In controller mode the prompt only reads pad buttons, so a keyboard Escape would otherwise leave
+-- it open with no way out; the pad's Start button also cancels. The key-up that follows the prompt's own close is swallowed for a short while (the seen-at time is
+-- refreshed every frame by the last-used-device hook below).
+_G._bb_escape_for_rebind_prompt = function()
+  local ok, ui = pcall(function() return UIMgr:try_get_visible_ui('ui_input_listener') end)
+  local now = CS.UnityEngine.Time.realtimeSinceStartup
+  if ok and ui then
+    pcall(function() ui:ui_hide() end)
+    _G._bb_rebind_seen_at = now
+    return true
+  end
+  return _G._bb_rebind_seen_at ~= nil and now - _G._bb_rebind_seen_at < 0.6
+end
+-- The patch decides pad mode as ""pad connected and not SDKManager:is_support_key_mouse()"", which suits a phone but leaves a PC (keyboard always present) in
+-- keyboard mode. Here pad mode means ""pad connected and the pad was the last device used"": pad input switches the hints / rebind page to controller, keyboard or
+-- mouse input switches them back, and unplugging the pad returns to keyboard. Every consumer already asks InputMgr:is_pad_mode(), so only that decision changes.
+-- Keyboard activity uses typed characters, mouse buttons / movement and a few non-character keys, not Input.anyKeyDown, which also fires for joystick buttons.
+-- Kept as a _G field: the guard chunk is close to Lua's 200-local limit.
+_G._bb_hook_last_input = function(m)
+  if type(m) ~= 'table' or m._bb_last_input_hooked then return end
+  if type(m.gamepad_update) ~= 'function' or type(m.is_pad_mode) ~= 'function' then return end
+  m._bb_last_input_hooked = true
+  local CSInput = CS.UnityEngine.Input
+  local KeyCode = CS.UnityEngine.KeyCode
+  local keys = {}
+  for _, name in ipairs({'Escape', 'Space', 'Return', 'Tab', 'Backspace', 'LeftShift', 'RightShift', 'LeftControl', 'RightControl', 'LeftAlt', 'RightAlt',
+    'UpArrow', 'DownArrow', 'LeftArrow', 'RightArrow', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12'}) do
+    local ok, key = pcall(function() return KeyCode[name] end)
+    if ok and key ~= nil then keys[#keys + 1] = {name = name, key = key} end
+  end
+  local function pad_active(self)
+    local prev = self.v_pad_prev
+    if type(prev) == 'table' then
+      for _, down in pairs(prev) do
+        if down == true then return true end
+      end
+    end
+    local g = CS.UnityEngine.InputSystem.Gamepad.current
+    if not g then return false end
+    local ls = g.leftStick:ReadValue()
+    local rs = g.rightStick:ReadValue()
+    return (ls.x * ls.x + ls.y * ls.y) > 0.25 or (rs.x * rs.x + rs.y * rs.y) > 0.25
+  end
+  -- Keyboard or mouse evidence for the last-used-device rule. In menus the mouse and Escape are ignored: the virtual mouse (below) produces both, and a physical mouse
+  -- must not flip the mode there either, or a pad button could never be rebound after clicking its row.
+  local function keyboard_mouse_active(menu)
+    if CSInput.inputString ~= '' then return 'typed ' .. CSInput.inputString end
+    if not menu then
+      for i = 0, 2 do
+        if CSInput.GetMouseButtonDown(i) then return 'mouse button ' .. i end
+      end
+      local moved = math.abs(CSInput.GetAxis('Mouse X')) + math.abs(CSInput.GetAxis('Mouse Y'))
+      if moved >= 0.2 then return 'mouse moved ' .. moved end
+    end
+    for i = 1, #keys do
+      local k = keys[i]
+      if not (menu and k.name == 'Escape') and CSInput.GetKeyDown(k.key) then return 'key ' .. k.name end
+    end
+    return nil
+  end
+  -- True when the pad should drive a mouse instead of the character: the game is paused, the character cannot be controlled (menus, story, login) or a full-screen
+  -- page is open. These are the same signals the CE pad code uses to stop steering the character and camera. Second result names the reason, for the log.
+  local function menu_context()
+    local ok, res, reason = pcall(function()
+      if UIMgr and UIMgr.try_get_visible_ui and UIMgr:try_get_visible_ui('uilogin') then return true, 'login' end
+      if not SceneMgr then return true, 'no scene manager' end
+      if SceneMgr.get_game_pause and SceneMgr:get_game_pause() then return true, 'paused' end
+      if not (SceneMgr.is_can_controlled and SceneMgr:is_can_controlled()) then return true, 'not controllable' end
+      if UIMgr and UIMgr.has_opening_fullscreen_ui and UIMgr:has_opening_fullscreen_ui() then return true, 'full-screen page' end
+      return false, 'in control'
+    end)
+    if not ok then return false, 'error' end
+    return res, reason
+  end
+  -- True while the rebind prompt is capturing a button; the pad's South button must then reach the prompt, not become a mouse click.
+  local function listener_open()
+    local ok, ui = pcall(function() return UIMgr:try_get_visible_ui('ui_input_listener') end)
+    return ok and ui and true or false
+  end
+  -- Switches the shim's gamepad-driven virtual mouse; logs each change once. A failed call is reported once and not retried. The call goes through Gamepad.BBSetMenuMouse,
+  -- a method the stub patcher adds to the Gamepad type: xLua resolves Gamepad (the CE pad code uses it) but could not find the shim's own type by name.
+  local function set_menu_mouse(self, want, reason)
+    if self.v_bb_menu_mouse == want or self.v_bb_menu_mouse_failed then return end
+    local ok, err = pcall(function() CS.UnityEngine.InputSystem.Gamepad.BBSetMenuMouse(want) end)
+    if not ok then
+      self.v_bb_menu_mouse_failed = true
+      CS.UnityEngine.Debug.LogWarning('[BBHost-InputMode] virtual mouse unavailable: ' .. tostring(err))
+      return
+    end
+    self.v_bb_menu_mouse = want
+    CS.UnityEngine.Debug.Log('[BBHost-InputMode] virtual mouse: ' .. (want and 'on' or 'off') .. ' (' .. tostring(reason) .. ')')
+  end  -- Keyboard and controller bindings share one saved slot per button (button_dodge, ...), which suits a phone where the mode never changes but not a PC where it
+  -- flips live: a controller button recorded in pad mode would show up as a keyboard binding. So each mode keeps its own set of bindings and the slot always holds the
+  -- set of the active mode. The sets live in their own LocalStorage key (bb_button_sets, per player), NOT in the game's settings table: BattleSettingMgr:check_old_setting
+  -- treats any key it does not know as an old save and resets ALL local settings (graphics included) at the next load. The slot's mode is read from its contents
+  -- (a pad id means pad mode). Sets that older builds kept inside the settings table are migrated into the store and removed from the table.
+  -- The movement keys are hidden in pad mode and never hold pad ids, so they are not swapped.
+  local button_keys_cache = nil
+  local function swapped_keys()
+    if button_keys_cache then return button_keys_cache.keys, button_keys_cache.hidden, button_keys_cache.cfg end
+    local out, hidden = {}, {}
+    local ok, cfg = pcall(require, 'uimodule.battle_setting.battle_setting_cfg')
+    if ok and type(cfg) == 'table' and type(cfg.BTNNAME_INFO) == 'table' then
+      for _, t in pairs(cfg.BTNNAME_INFO) do
+        if m.PAD_HIDDEN[t.key] then hidden[#hidden + 1] = t.key else out[#out + 1] = t.key end
+      end
+      button_keys_cache = {keys = out, hidden = hidden, cfg = cfg}
+      return out, hidden, cfg
+    end
+    return out, hidden, nil
+  end
+  -- True when the game replaced its settings table (login, cancel) since the bindings were last checked, so the slot has to be looked at again.
+  local function info_changed(self)
+    local info = BattleSettingMgr and BattleSettingMgr.v_local_setting_info
+    return type(info) == 'table' and info ~= self.v_bb_synced_info
+  end
+  local function sync_buttons(self, want)
+    local mgr = BattleSettingMgr
+    local info = mgr and mgr.v_local_setting_info
+    if type(info) ~= 'table' then return end
+    local legacy = info.bb_button_sets
+    info.bb_buttons_mode = nil
+    info.bb_button_sets = nil
+    local keys, hidden, cfg = swapped_keys()
+    if #keys == 0 or Global == nil or Global.player_uuid == nil then return end
+    local cur = 'kb'
+    for _, k in ipairs(keys) do
+      if m.PAD_SPEC[info[k]] then cur = 'pad' break end
+    end
+    local all_ok, all = pcall(function() return LocalStorage:load_table('bb_button_sets') end)
+    if not all_ok or type(all) ~= 'table' then all = {} end
+    local uid = tostring(Global.player_uuid)
+    local mine = all[uid]
+    if type(mine) ~= 'table' then mine = {} all[uid] = mine end
+    local dirty = false
+    if type(legacy) == 'table' then
+      for _, md in ipairs({'kb', 'pad'}) do
+        if mine[md] == nil and type(legacy[md]) == 'table' then mine[md] = legacy[md] dirty = true end
+      end
+    end
+    if cur ~= want then
+      local stashed = {}
+      for _, k in ipairs(keys) do stashed[k] = info[k] end
+      mine[cur] = stashed
+      local target = mine[want]
+      if type(target) == 'table' then
+        for _, k in ipairs(keys) do
+          if target[k] ~= nil then info[k] = target[k] end
+        end
+      elseif want == 'kb' then
+        local keep = {gpg_button_show = info.gpg_button_show}
+        for _, k in ipairs(hidden) do keep[k] = info[k] end
+        mgr:reset_local_setting_info_to_default(false, cfg.PageTag.PCTouch)
+        for k, v in pairs(keep) do info[k] = v end
+      else
+        for _, k in ipairs(keys) do info[k] = m.PAD_DEFAULT[k] or info[k] end
+      end
+      dirty = true
+      CS.UnityEngine.Debug.Log('[BBHost-InputMode] button set: ' .. cur .. ' -> ' .. want)
+    end
+    if dirty then pcall(function() LocalStorage:save_table('bb_button_sets', all) end) end
+    self.v_bb_synced_info = info
+    if cur ~= want then
+      if want == 'kb' then mgr:init_keyboard_setting() else m:pad_invalidate() end
+    end
+  end  -- True while a rebind is in progress (the key-capture prompt, or the confirmation shown when the key is already taken); the mode must not flip then.
+  local function recording_busy()
+    for _, name in ipairs({'ui_input_listener', 'uinotice_tips'}) do
+      local ok, ui = pcall(function() return UIMgr:try_get_visible_ui(name) end)
+      if ok and ui then return true end
+    end
+    return false
+  end
+  -- Refuses to store a keyboard code while in pad mode or a pad id while in keyboard mode (the confirmation popup can finish after the mode changed).
+  local function install_set_guard(self)
+    local mgr = BattleSettingMgr
+    if self._bb_set_guarded or not mgr or type(mgr.set_gpg_custom_button) ~= 'function' then return end
+    self._bb_set_guarded = true
+    local orig_set = mgr.set_gpg_custom_button
+    mgr.set_gpg_custom_button = function(this, btn_key, code)
+      if code ~= 0 and not m.PAD_HIDDEN[btn_key] and (m.PAD_SPEC[code] ~= nil) ~= (m:is_pad_mode() == true) then
+        CS.UnityEngine.Debug.LogWarning('[BBHost-InputMode] ignored a binding from the other device: ' .. tostring(btn_key) .. ' = ' .. tostring(code))
+        return
+      end
+      return orig_set(this, btn_key, code)
+    end
+  end  m.is_pad_mode = function(self)
+    return self.v_pad_connected == true and self.v_bb_last_device == 'pad'
+  end
+  local orig_update = m.gamepad_update
+  m.gamepad_update = function(self, ...)
+    local r = orig_update(self, ...)
+    local ok, err = pcall(function()
+      local was = self.v_bb_last_device
+      local menu = menu_context()
+      local now = was or 'kb'
+      local why = nil
+      if not self.v_pad_connected then
+        now = 'kb'
+        why = 'no pad'
+      elseif pad_active(self) then
+        now = 'pad'
+        why = 'pad input'
+      else
+        local k = keyboard_mouse_active(menu)
+        if k then
+          now = 'kb'
+          why = k
+        end
+      end
+      local busy = false
+      if now ~= was or info_changed(self) then busy = recording_busy() end
+      if busy then return end
+      install_set_guard(self)
+      if now == was and info_changed(self) then sync_buttons(self, now) end
+      if now ~= was then
+        self.v_bb_last_device = now
+        CS.UnityEngine.Debug.Log('[BBHost-InputMode] last used device: ' .. now .. ' (' .. tostring(why) .. ')')
+        sync_buttons(self, now)
+        if was ~= nil then
+          MsgGame:mq_publish2(Const.MSG_UPDATE_INPUT_SETTING)
+          -- The settings page builds its button labels once when it opens and does not listen for the message above, so an open page is refreshed directly.
+          local page_ok, page = pcall(function() return UIMgr:try_get_visible_ui('battle_setting') end)
+          if page_ok and page and type(page.refresh_gpg_page) == 'function' then page:refresh_gpg_page(true) end
+        end
+      end
+    end)
+    pcall(function()
+      local menu, reason = menu_context()
+      local prompt_open = listener_open()
+      if prompt_open then _G._bb_rebind_seen_at = CS.UnityEngine.Time.realtimeSinceStartup end
+      set_menu_mouse(self, menu and self.v_pad_connected == true and self.v_bb_last_device == 'pad' and not prompt_open, reason)
+    end)
+    if not ok and not self.v_bb_mode_failed then
+      self.v_bb_mode_failed = true
+      CS.UnityEngine.Debug.LogWarning('[BBHost-InputMode] device detection failed: ' .. tostring(err))
+    end
+    return r
+  end
+end
 _bb_guard_ui_finger_guide(package and package.loaded and package.loaded['uimodule.guide.ui_finger_guide'])
 _bb_guard_battle_setting(package and package.loaded and package.loaded['uimodule.battle_setting.battle_setting_main'])
 _bb_guard_fight_ui(package and package.loaded and package.loaded['uimodule.fight.fight'])
 _bb_guard_input_mgr(package and package.loaded and package.loaded['manager.input.input_mgr'])
+_G._bb_hook_last_input(package and package.loaded and package.loaded['manager.input.input_mgr'])
 _bb_guard_battle_setting_mgr(package and package.loaded and package.loaded['gamelogic.battle_setting.battle_setting_mgr'])
 _bb_guard_login_ui(package and package.loaded and package.loaded['uimodule.login.login'])
 _bb_guard_climbing_tower(package and package.loaded and (package.loaded['uimodule.climbing_tower.ui_climbing_tower_main'] or package.loaded['uimodule/climbing_tower/ui_climbing_tower_main']))
@@ -3586,6 +3732,7 @@ if not _G._bb_req_guarded and _G.require then
       _bb_guard_fight_ui(res)
     elseif modname == 'manager.input.input_mgr' then
       _bb_guard_input_mgr(res)
+      _G._bb_hook_last_input(res)
     elseif modname == 'gamelogic.battle_setting.battle_setting_mgr' then
       _bb_guard_battle_setting_mgr(res)
     elseif modname == 'uimodule.login.login' then
@@ -3598,6 +3745,8 @@ if not _G._bb_req_guarded and _G.require then
       _bb_guard_chapter_detail_ui(res)
     elseif modname == 'uimodule.chapter.chapter_detail.ui_chapter_detail_info' or modname == 'uimodule/chapter/chapter_detail/ui_chapter_detail_info' then
       _bb_guard_chapter_detail_info(res)
+    elseif modname == 'uimodule.tip.player_exit_tip' then
+      _G._bb_guard_exit_tip(res)
     elseif modname == 'manager.scene.scene_tp_point' or modname == 'manager/scene/scene_tp_point' then
       _bb_guard_scene_tp_point(res)
     elseif modname == 'ui.uiobject' or modname == 'ui/uiobject' then
@@ -3927,7 +4076,7 @@ return ''
             if (_fightEndPollTimer <= 0f)
             {
                 _fightEndPollTimer = 0.25f;
-                try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_check_pending_fight_end then _G._bb_check_pending_fight_end() end; if _G._bb_check_prologue_auto_interact then _G._bb_check_prologue_auto_interact() end", "BBFightEndWatchdog", null }); } catch { }
+                try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_check_prologue_auto_interact then _G._bb_check_prologue_auto_interact() end", "BBFightEndWatchdog", null }); } catch { }
                 if (!_interactBtnRayLogged && EventSystem.current != null)
                 {
                     try

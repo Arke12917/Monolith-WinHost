@@ -3,11 +3,18 @@ import concurrent.futures
 import json
 import os
 import shutil
+import sys
 import time
 import zipfile
 
 import UnityPy
 from UnityPy.enums import BuildTarget
+
+# The embedded Python's python312._pth file switches off the rule that puts the script's own folder on sys.path, so the helper module that sits
+# next to this script is not found unless its folder is added by hand. (Running with a normal Python does not need this, which is how it was missed.)
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import hdr_texture_fix
 
 KEY_BYTES = bytes.fromhex("5f6c4e3f3a3f233f3f3f3f663f1a3f3f")
 
@@ -41,6 +48,7 @@ def source_signature(src_kind, src_path, apk_stat=None, apk_info=None):
             "apk_mtime_ns": apk_stat.st_mtime_ns,
             "entry_crc": apk_info.CRC,
             "entry_size": apk_info.file_size,
+            "hdr_fix": hdr_texture_fix.HDR_FIX_VERSION,
         }
 
     src_stat = os.stat(src_path)
@@ -49,6 +57,7 @@ def source_signature(src_kind, src_path, apk_stat=None, apk_info=None):
         "path": os.path.normcase(os.path.abspath(src_path)),
         "size": src_stat.st_size,
         "mtime_ns": src_stat.st_mtime_ns,
+        "hdr_fix": hdr_texture_fix.HDR_FIX_VERSION,
     }
 
 
@@ -81,6 +90,13 @@ def process_one(item):
                 f._m_target_platform = int(BuildTarget.StandaloneWindows64)
                 f.target_platform = BuildTarget.StandaloneWindows64
                 f.mark_changed()
+
+        # The PC player cannot read ASTC HDR textures (the sky and the reflection probes came out as a garbled mosaic), so store them as half-float.
+        converted, unconverted = hdr_texture_fix.convert_hdr_textures(env)
+        if converted:
+            print(f"HDR textures converted in {bname}: {', '.join(converted)}", flush=True)
+        for tex_name, reason in unconverted:
+            print(f"WARNING: HDR texture {tex_name} in {bname} left as ASTC HDR: {reason}", flush=True)
 
         out_bytes = env.file.save(packer="lz4")
         tmp_p = out_p + ".tmp"

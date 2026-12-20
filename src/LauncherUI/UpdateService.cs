@@ -392,7 +392,7 @@ internal static class UpdateService
                 "Hairibar.NaughtyExtensions.dll", "GameUpdate.dll", "Hairibar.EngineExtensions.dll",
                 "Hairibar.Ragdoll.Core.dll", "Hairibar.Ragdoll.Animation.dll", "BakeryRuntimeAssembly.dll",
                 "spine-unity.dll", "Assembly-CSharp.dll", "CriWareImpl.dll", "HostBootstrap.dll",
-                "Cinemachine.dll", "DOTween.dll", "DOTween.Modules.dll", "Newtonsoft.Json.dll",
+                "Cinemachine.dll", "DOTween.dll", "DOTween.Modules.dll", "DOTweenPro.dll", "DOTweenPro.Scripts.dll", "Newtonsoft.Json.dll",
                 "LitJson.dll", "UniRx.Async.dll", "AOTMain.dll", "Pathfinding.Ionic.Zip.Reduced.dll",
                 "Unpacker.dll", "HiveSDKv4.dll", "XIGNCode3.dll", "GooglePlayGamesUtil.dll"
             };
