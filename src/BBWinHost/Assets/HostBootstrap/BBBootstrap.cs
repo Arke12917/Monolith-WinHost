@@ -1282,24 +1282,114 @@ _G._bb_is_prologue_active = function()
     end
     uname = tostring(CS.UnityEngine.SceneManagement.SceneManager.GetActiveScene().name or '')
   end)
-  local active = (_BB_PROLOGUE_SCENES[sname] == true) or (_BB_PROLOGUE_SCENES[uname] == true)
-  local logKey = sname .. '|' .. uname
-  if logKey ~= '|' and _G._bb_last_prologue_scene ~= logKey then
+  local sceneMatched = (_BB_PROLOGUE_SCENES[sname] == true) or (_BB_PROLOGUE_SCENES[uname] == true)
+  local active = false
+  local nodeId, roomId, episodeId, storyId = nil, nil, nil, nil
+  local matchReason = 'default_non_prologue'
+  if sceneMatched then
+    pcall(function()
+      if TowerMgr and TowerMgr.get_cur_node_id then nodeId = TowerMgr:get_cur_node_id() end
+      local rm = TowerMgr and TowerMgr.get_cur_room and TowerMgr:get_cur_room()
+      if rm then roomId = rm.v_room_id end
+      if nodeId and ShareRes and ShareRes.get_chapter_node_cfg then
+        local ncfg = ShareRes.get_chapter_node_cfg(nodeId)
+        if type(ncfg) == 'table' then episodeId = ncfg.EpisodeId end
+      end
+      if StoryMgr and StoryMgr.v_cur_story_id then storyId = StoryMgr.v_cur_story_id end
+    end)
+    local nodeNum = tonumber(nodeId)
+    local epNum = tonumber(episodeId)
+    local roomNum = tonumber(roomId)
+    local storyNum = tonumber(storyId)
+    if nodeNum == 300018 or nodeNum == 300501 or epNum == 10030100 or roomNum == 10030100 or nodeNum == 10030100 then
+      active = false
+      matchReason = 'excluded_ch3_node'
+    elseif roomNum == 1001 then
+      active = true
+      matchReason = 'room=1001'
+    elseif storyNum == 100100011 or (storyNum ~= nil and storyNum >= 5000101 and storyNum <= 5000103) then
+      active = true
+      matchReason = 'story=' .. tostring(storyNum)
+    elseif nodeNum ~= nil and nodeNum == 1 and (epNum == nil or epNum == 0) then
+      active = true
+      matchReason = 'node=1'
+    elseif epNum ~= nil and epNum == 0 and nodeNum ~= nil and nodeNum > 0 and nodeNum < 100 then
+      active = true
+      matchReason = 'ep=0_node=' .. tostring(nodeNum)
+    else
+      active = false
+      matchReason = 'not_confirmed_prologue'
+    end
+  end
+  local logKey = sname .. '|' .. uname .. '|' .. tostring(active) .. '|' .. tostring(nodeId) .. '|' .. tostring(roomId) .. '|' .. tostring(episodeId)
+  if logKey ~= '||false|nil|nil|nil' and _G._bb_last_prologue_scene ~= logKey then
     _G._bb_last_prologue_scene = logKey
-    CS.UnityEngine.Debug.Log(string.format('[BBHost-Prologue] scene=%s unity=%s active=%s', sname, uname, tostring(active)))
+    if sceneMatched then
+      CS.UnityEngine.Debug.Log(string.format(
+        '[BBHost-Prologue] %s check: active=%s reason=%s node=%s room=%s ep=%s story=%s',
+        sname ~= '' and sname or uname, tostring(active), matchReason, tostring(nodeId), tostring(roomId), tostring(episodeId), tostring(storyId)))
+    else
+      CS.UnityEngine.Debug.Log(string.format('[BBHost-Prologue] scene=%s unity=%s active=%s', sname, uname, tostring(active)))
+    end
+  end
+  if not active then
+    if _G._bb_prologue_zoom ~= nil then _G._bb_prologue_zoom = nil end
+    local cam = Global and Global.camera
+    if cam and cam._bb_prologue_zoom_applied then
+      cam._bb_prologue_zoom_applied = nil
+      if not (_G._bb_is_3d_view_active and _G._bb_is_3d_view_active()) then
+        cam.v_disable_camera_distance_correct = false
+      end
+    end
+  end
+  return active
+end
+_G._bb_is_scripted_camera_active = function()
+  local cam = Global and Global.camera
+  if not cam then
+    if _G._bb_last_scripted_cam_active then
+      _G._bb_last_scripted_cam_active = false
+      CS.UnityEngine.Debug.Log('[BBHost-3DView] Scripted camera cleared (no_camera)')
+    end
+    return false
+  end
+  local cfgId = cam.v_camera_cfg_id
+  local scId = cam.v_scene_camera_id
+  local cfgNum = tonumber(cfgId)
+  local scNum = tonumber(scId)
+  local active = false
+  if cfgNum == 1 and not (scNum and scNum > 1000) then
+    cam._bb_scripted_scene_cam = false
+    active = false
+  elseif (cfgNum and cfgNum > 1000) or (scNum and scNum > 1000) or (cam._bb_scripted_scene_cam == true) then
+    active = true
+  end
+  if _G._bb_last_scripted_cam_active ~= active then
+    _G._bb_last_scripted_cam_active = active
+    if active then
+      CS.UnityEngine.Debug.Log(string.format(
+        '[BBHost-3DView] Scripted camera active (cfg=%s, mode=%s, sceneCam=%s)',
+        tostring(cfgId), tostring(cam.v_camera_mode), tostring(scId)))
+    else
+      cam._bb_tuned_cfg_id = nil
+      CS.UnityEngine.Debug.Log(string.format(
+        '[BBHost-3DView] Scripted camera cleared (cfg=%s, mode=%s, sceneCam=%s)',
+        tostring(cfgId), tostring(cam.v_camera_mode), tostring(scId)))
+    end
   end
   return active
 end
 _G._bb_is_3d_view_active = function()
   if CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) ~= 1 then return false end
-  if _G._bb_is_prologue_active and _G._bb_is_prologue_active() then return false end
+  if _G._bb_is_scripted_camera_active and _G._bb_is_scripted_camera_active() then return false end
   return true
 end
 _G._bb_get_gameplay_block_reason = function()
   if not Global or not Global.gamemode or not Global.gamemode:gmode_is_game() then return 'not_in_game' end
   if SceneMgr and SceneMgr:check_main_scene() then return 'main_scene' end
-  if _G._bb_is_prologue_active and _G._bb_is_prologue_active() then return 'prologue_cam' end
   if not Global.camera then return 'no_camera' end
+  if _G._bb_is_scripted_camera_active and _G._bb_is_scripted_camera_active() then return 'scripted_cam' end
+  if TimeLineSeqPlayer and TimeLineSeqPlayer.IS_PLAY_TIMELINE then return 'timeline' end
   if StoryMgr and StoryMgr.is_playing_full_screen_story and StoryMgr:is_playing_full_screen_story() then return 'story' end
   if not UIMgr then return 'no_uimanager' end
   local cur_ui = UIMgr:get_cur_show_ui_name()
@@ -1327,11 +1417,18 @@ _G._bb_is_free_view_gameplay = function()
 end
 _G._bb_3d_zoom = CS.UnityEngine.PlayerPrefs.GetFloat('BB_3DZoom', 5.2)
 if _G._bb_3d_zoom < 1.5 or _G._bb_3d_zoom > 12.0 then _G._bb_3d_zoom = 5.2 end
+_G._bb_get_locked_prologue_zoom = function()
+  if _G._bb_prologue_zoom == nil then
+    _G._bb_prologue_zoom = _G._bb_3d_zoom or 5.2
+  end
+  return _G._bb_prologue_zoom
+end
 _G._bb_apply_cam_zoom = function(cam, z, snapCur)
   if not cam then return end
   cam.v_disable_camera_distance_correct = true
   if cam.stop_distance_correct then cam:stop_distance_correct() end
   if cam.v_pinch_distance ~= nil then cam.v_pinch_distance = z end
+  if cam.v_cur_pinch_distance ~= nil then cam.v_cur_pinch_distance = z end
   if cam.v_target_distance ~= nil then cam.v_target_distance = z end
   if cam.v_target_val ~= nil then cam.v_target_val = z end
   if snapCur and cam.v_cur_distance ~= nil then cam.v_cur_distance = z end
@@ -1350,7 +1447,12 @@ _G._bb_hook_camera_mod = function()
     if mod.move_correct_distance_on_shouldermode then
       local orig_mc = mod.move_correct_distance_on_shouldermode
       mod.move_correct_distance_on_shouldermode = function(self, ...)
-        if Global and self == Global.camera and (_G._bb_is_3d_view_active() or (_G._bb_is_prologue_active() and _G._bb_prologue_zoom ~= nil)) then
+        if Global and self == Global.camera and (_G._bb_is_prologue_active() or _G._bb_is_3d_view_active()) then
+          if _G._bb_is_prologue_active() then
+            local z = _G._bb_get_locked_prologue_zoom()
+            self._bb_prologue_zoom_applied = true
+            _G._bb_apply_cam_zoom(self, z, true)
+          end
           return
         end
         return orig_mc(self, ...)
@@ -1360,8 +1462,13 @@ _G._bb_hook_camera_mod = function()
       local orig_ici = mod.init_camera_info
       mod.init_camera_info = function(self, ...)
         local r = orig_ici(self, ...)
-        if _G._bb_is_3d_view_active() and Global and self == Global.camera then
-          _G._bb_apply_cam_zoom(self, _G._bb_3d_zoom or 5.2, true)
+        if Global and self == Global.camera then
+          if _G._bb_is_prologue_active() then
+            self._bb_prologue_zoom_applied = true
+            _G._bb_apply_cam_zoom(self, _G._bb_get_locked_prologue_zoom(), true)
+          elseif _G._bb_is_3d_view_active() then
+            _G._bb_apply_cam_zoom(self, _G._bb_3d_zoom or 5.2, true)
+          end
         end
         return r
       end
@@ -1370,8 +1477,13 @@ _G._bb_hook_camera_mod = function()
       local orig_scd = mod.set_camera_to_default_pos_in_shouldermode
       mod.set_camera_to_default_pos_in_shouldermode = function(self, ...)
         local r = orig_scd(self, ...)
-        if _G._bb_is_3d_view_active() and Global and self == Global.camera then
-          _G._bb_apply_cam_zoom(self, _G._bb_3d_zoom or 5.2, true)
+        if Global and self == Global.camera then
+          if _G._bb_is_prologue_active() then
+            self._bb_prologue_zoom_applied = true
+            _G._bb_apply_cam_zoom(self, _G._bb_get_locked_prologue_zoom(), true)
+          elseif _G._bb_is_3d_view_active() then
+            _G._bb_apply_cam_zoom(self, _G._bb_3d_zoom or 5.2, true)
+          end
         end
         return r
       end
@@ -1379,6 +1491,15 @@ _G._bb_hook_camera_mod = function()
     if mod.check_camera_collider then
       local orig_ccc = mod.check_camera_collider
       mod.check_camera_collider = function(self, hit_distance, ...)
+        if Global and self == Global.camera and _G._bb_is_prologue_active() then
+          local locked = _G._bb_get_locked_prologue_zoom()
+          self._bb_prologue_zoom_applied = true
+          self._bb_coll_hold = 0
+          self._bb_colliding = false
+          self.v_is_collider = false
+          _G._bb_apply_cam_zoom(self, locked, true)
+          return
+        end
         if _G._bb_is_3d_view_active() and Global and self == Global.camera then
           local desired = _G._bb_3d_zoom or 5.2
           local dt = CS.UnityEngine.Time.unscaledDeltaTime or 0.016
@@ -1421,12 +1542,20 @@ _G._bb_hook_camera_mod = function()
     if mod._update_distance then
       local orig_ud = mod._update_distance
       mod._update_distance = function(self, ...)
+        local usePro = _G._bb_is_prologue_active()
         local use3d = _G._bb_is_3d_view_active()
-        local usePro = (not use3d) and _G._bb_is_prologue_active() and (_G._bb_prologue_zoom ~= nil)
-        if (use3d or usePro) and Global and self == Global.camera then
+        if usePro and Global and self == Global.camera then
+          local locked = _G._bb_get_locked_prologue_zoom()
+          self._bb_prologue_zoom_applied = true
+          self._bb_colliding = false
+          self.v_is_collider = false
+          _G._bb_apply_cam_zoom(self, locked, true)
+          return locked
+        end
+        if use3d and Global and self == Global.camera then
           local dt = CS.UnityEngine.Time.unscaledDeltaTime or 0.016
           if dt < 0.0005 then dt = 0.0005 elseif dt > 0.05 then dt = 0.05 end
-          local desired = usePro and _G._bb_prologue_zoom or (_G._bb_3d_zoom or 5.2)
+          local desired = _G._bb_3d_zoom or 5.2
           local cur = self.v_cur_distance or desired
           local tgt = self.v_target_distance or desired
           local speed = (tgt < cur) and (self._bb_colliding and 14.0 or 12.0) or 6.0
@@ -1450,51 +1579,102 @@ _G._bb_hook_camera_mod = function()
         return 0, 0, 0
       end
     end
+    if mod.set_camera_id and not mod._bb_mod_set_cam_hooked then
+      mod._bb_mod_set_cam_hooked = true
+      local orig_msci = mod.set_camera_id
+      mod.set_camera_id = function(self, cam_id, ...)
+        if Global and self == Global.camera then
+          local idNum = tonumber(cam_id)
+          if cam_id == nil or (idNum and idNum <= 1000) then
+            self._bb_scripted_scene_cam = false
+          end
+          _G._bb_cam_transition_pending = true
+        end
+        return orig_msci(self, cam_id, ...)
+      end
+    end
+    if mod.set_scene_camera and not mod._bb_mod_set_sc_hooked then
+      mod._bb_mod_set_sc_hooked = true
+      local orig_mssc = mod.set_scene_camera
+      mod.set_scene_camera = function(self, cam_id, ...)
+        if Global and self == Global.camera then
+          local idNum = tonumber(cam_id)
+          self._bb_scripted_scene_cam = (idNum ~= nil and idNum > 1000)
+          _G._bb_cam_transition_pending = true
+        end
+        return orig_mssc(self, cam_id, ...)
+      end
+    end
     CS.UnityEngine.Debug.Log('[BBHost-3DView] Hooked obj.camera smooth zoom & ground collision')
   end
 end
 _G._bb_set_3d_zoom = function(z)
-  _G._bb_3d_zoom = z
   _G._bb_hook_camera_mod()
+  if _G._bb_is_prologue_active and _G._bb_is_prologue_active() then
+    local locked = _G._bb_get_locked_prologue_zoom()
+    if Global and Global.camera then
+      Global.camera._bb_prologue_zoom_applied = true
+      _G._bb_apply_cam_zoom(Global.camera, locked, true)
+    end
+    return
+  end
+  _G._bb_3d_zoom = z
   if Global and Global.camera then
     _G._bb_apply_cam_zoom(Global.camera, z, false)
   end
 end
 _G._bb_set_prologue_zoom = function(z)
+  if not (_G._bb_is_prologue_active and _G._bb_is_prologue_active()) then
+    _G._bb_prologue_zoom = nil
+    return
+  end
   _G._bb_prologue_zoom = z
   _G._bb_hook_camera_mod()
   if Global and Global.camera then
+    Global.camera._bb_prologue_zoom_applied = true
     _G._bb_apply_cam_zoom(Global.camera, z, false)
   end
 end
 _G._bb_pan_camera = function(dx, dy, forceTune)
   if not Global or not Global.camera then return end
   _G._bb_hook_camera_mod()
+  if _G._bb_is_scripted_camera_active and _G._bb_is_scripted_camera_active() then return end
+  if TimeLineSeqPlayer and TimeLineSeqPlayer.IS_PLAY_TIMELINE then return end
   local cam = Global.camera
   local cfgId = cam.v_camera_cfg_id
+  local curRoomId = nil
+  pcall(function()
+    local rm = TowerMgr and TowerMgr.get_cur_room and TowerMgr:get_cur_room()
+    if rm then curRoomId = rm.v_room_id end
+  end)
   local modeChanged = Config and Config.CAMERA_VIEW_TYPE and cam.v_camera_mode ~= Config.CAMERA_VIEW_TYPE.SHOULDER
   if modeChanged then
     cam.v_camera_mode = Config.CAMERA_VIEW_TYPE.SHOULDER
   end
+  local inPrologue = _G._bb_is_prologue_active and _G._bb_is_prologue_active() or false
   if not cam._bb_3d_tuned then
     cam._bb_3d_tuned = true
     cam._bb_tuned_cfg_id = cfgId
+    cam._bb_tuned_room_id = curRoomId
     if cam.v_min_angle_x then cam.v_min_angle_x = math.min(cam.v_min_angle_x, -25) end
     if cam.v_max_angle_x then cam.v_max_angle_x = math.max(cam.v_max_angle_x, 55) end
     if cam.v_target_euler then
       cam.v_target_euler.x = 18
       if cam._clamp_euler then pcall(cam._clamp_euler, cam, cam.v_target_euler) end
     end
-    local z = _G._bb_3d_zoom or 5.2
+    local z = inPrologue and _G._bb_get_locked_prologue_zoom() or (_G._bb_3d_zoom or 5.2)
+    if inPrologue then cam._bb_prologue_zoom_applied = true end
     _G._bb_apply_cam_zoom(cam, z, true)
     CS.UnityEngine.Debug.Log('[BBHost-3DView] Engaged 3D View camera tuning')
-  elseif cam._bb_tuned_cfg_id ~= cfgId or modeChanged then
+  elseif forceTune or cam._bb_tuned_cfg_id ~= cfgId or cam._bb_tuned_room_id ~= curRoomId or modeChanged then
     cam._bb_tuned_cfg_id = cfgId
+    cam._bb_tuned_room_id = curRoomId
     if cam.v_min_angle_x then cam.v_min_angle_x = math.min(cam.v_min_angle_x, -25) end
     if cam.v_max_angle_x then cam.v_max_angle_x = math.max(cam.v_max_angle_x, 55) end
-    local z = _G._bb_3d_zoom or 5.2
-    _G._bb_apply_cam_zoom(cam, z, false)
-    CS.UnityEngine.Debug.Log('[BBHost-3DView] Re-applied 3D View camera tuning after transition (cfg=' .. tostring(cfgId) .. ')')
+    local z = inPrologue and _G._bb_get_locked_prologue_zoom() or (_G._bb_3d_zoom or 5.2)
+    if inPrologue then cam._bb_prologue_zoom_applied = true end
+    _G._bb_apply_cam_zoom(cam, z, inPrologue)
+    CS.UnityEngine.Debug.Log(string.format('[BBHost-3DView] Re-applied 3D View camera tuning after transition (cfg=%s, room=%s)', tostring(cfgId), tostring(curRoomId)))
   end
   if cam.v_allow_rotation ~= nil then cam.v_allow_rotation = true end
   if cam.v_swipe_rotation_x ~= nil and cam.v_swipe_rotation_x == 0 then cam.v_swipe_rotation_x = 0.25 end
@@ -1524,6 +1704,7 @@ _G._bb_pan_camera_end = function()
 end
 _G._bb_check_camera_transition = function()
   if _G._bb_get_gameplay_block_reason and _G._bb_get_gameplay_block_reason() ~= '' then return false end
+  if _G._bb_is_scripted_camera_active and _G._bb_is_scripted_camera_active() then return false end
   if not Global or not Global.camera then return false end
   _G._bb_hook_camera_mod()
   local cam = Global.camera
@@ -1579,6 +1760,98 @@ _G._bb_cam_diag_str = function()
   return string.format('mode=%s allowRot=%s cfg=%s pinch=%s',
     tostring(cam.v_camera_mode), tostring(cam.v_allow_rotation),
     tostring(cam.v_camera_cfg_id), tostring(cam.v_pinch_distance))
+end
+_G._bb_skill_aim_state = { active = false, code = nil, mode = nil, dirX = 0, dirZ = 1 }
+_G._bb_update_skill_aim = function(isLocked, mouseX, mouseY, deltaX, deltaY)
+  local st = _G._bb_skill_aim_state
+  local ind = package and package.loaded and (package.loaded['uimodule.fight.skill_indicator'] or package.loaded['uimodule/fight/skill_indicator'])
+  if type(ind) ~= 'table' or type(ind.get_key) ~= 'function' or type(ind.set_cur_pos) ~= 'function' then
+    if st.active then
+      st.active = false
+      CS.UnityEngine.Debug.Log('[BBHost-SkillAim] Released (code=' .. tostring(st.code) .. ')')
+      st.code = nil
+      st.mode = nil
+    end
+    return
+  end
+  local activeCode, activeKey = nil, nil
+  for code = 1, 40 do
+    local ok, k = pcall(ind.get_key, code)
+    if ok and type(k) == 'table' and k.v_enable == true and k.joy_stick_r ~= nil and k.joy_stick_r > 0 then
+      activeCode = code
+      activeKey = k
+      break
+    end
+  end
+  if not activeCode or not Global or not Global.hero or not Global.hero.get_pos_vec3 then
+    if st.active then
+      st.active = false
+      CS.UnityEngine.Debug.Log('[BBHost-SkillAim] Released (code=' .. tostring(st.code) .. ')')
+      st.code = nil
+      st.mode = nil
+    end
+    return
+  end
+  local camObj = CS.UnityEngine.Camera.main
+  if not camObj and Global.camera and Global.camera.v_camera then camObj = Global.camera.v_camera end
+  if not camObj then return end
+  local hpos = Global.hero:get_pos_vec3()
+  if not hpos then return end
+  local modeName = isLocked and 'locked' or 'unlocked'
+  if isLocked and _G._bb_is_scripted_camera_active and _G._bb_is_scripted_camera_active() then
+    isLocked = false
+    modeName = 'unlocked'
+  end
+  local wx, wz = nil, nil
+  local range = 8.0
+  if activeKey.area and type(activeKey.area.sizex) == 'number' and activeKey.area.sizex > 0 then
+    range = activeKey.area.sizex * 0.5
+  end
+  if isLocked then
+    if (not st.active) or st.code ~= activeCode or st.mode ~= modeName then
+      local fwd = camObj.transform.forward
+      local flen = math.sqrt(fwd.x * fwd.x + fwd.z * fwd.z)
+      if flen > 0.001 then
+        st.dirX = fwd.x / flen
+        st.dirZ = fwd.z / flen
+      else
+        st.dirX = 0
+        st.dirZ = 1
+      end
+    elseif math.abs(deltaX or 0) > 0.0001 or math.abs(deltaY or 0) > 0.0001 then
+      local yaw = (deltaX or 0) * 0.025
+      local c = math.cos(yaw)
+      local s = math.sin(yaw)
+      local nx = st.dirX * c + st.dirZ * s
+      local nz = -st.dirX * s + st.dirZ * c
+      local nlen = math.sqrt(nx * nx + nz * nz)
+      if nlen > 0.001 then
+        st.dirX = nx / nlen
+        st.dirZ = nz / nlen
+      end
+    end
+    wx = hpos.x + st.dirX * range
+    wz = hpos.z + st.dirZ * range
+  else
+    local ray = camObj:ScreenPointToRay(CS.UnityEngine.Vector3(mouseX, mouseY, 0))
+    local dy = ray.direction.y
+    if math.abs(dy) > 0.0001 then
+      local t = (hpos.y - ray.origin.y) / dy
+      if t > 0 and t < 500 then
+        wx = ray.origin.x + ray.direction.x * t
+        wz = ray.origin.z + ray.direction.z * t
+      end
+    end
+  end
+  if wx == nil or wz == nil then return end
+  if (not st.active) or st.code ~= activeCode or st.mode ~= modeName then
+    st.active = true
+    st.code = activeCode
+    st.mode = modeName
+    CS.UnityEngine.Debug.Log(string.format('[BBHost-SkillAim] Engaged (code=%s, mode=%s)', tostring(activeCode), modeName))
+  end
+  if ind.can_drag_state_map then ind.can_drag_state_map[activeCode] = true end
+  pcall(ind.set_cur_pos, activeCode, wx, wz)
 end
 _G._bb_cutscene_exit_diag = function()
   local cur_ui = UIMgr and UIMgr.get_cur_show_ui_name and UIMgr:get_cur_show_ui_name() or 'nil'
@@ -1958,7 +2231,7 @@ end
 
 local function _bb_apply_fight_hud(ui_obj)
   if not ui_obj or not ui_obj.v_uiobjects then return end
-  local is3d = (_G._bb_is_3d_view_active and _G._bb_is_3d_view_active()) or false
+  local is3d = (CS.UnityEngine.PlayerPrefs.GetInt('BB_3DView', 0) == 1)
 
   -- 1. Hide/Restore Left-Side Mobile Virtual Joystick without disabling WASD
   local pj = ui_obj.v_uiobjects.PanelJoystick
@@ -3608,34 +3881,10 @@ _G._bb_check_prologue_auto_interact = function()
   end
   if not _G._bb_prologue_logged then
     _G._bb_prologue_logged = true
-    CS.UnityEngine.Debug.Log('[BBHost-Prologue] _bb_is_prologue_active()=true (3D View suppressed, prologue zoom enabled)')
+    CS.UnityEngine.Debug.Log('[BBHost-Prologue] _bb_is_prologue_active()=true (3D View enabled, prologue zoom lock only; auto-interact disabled)')
   end
-  if StoryMgr and StoryMgr.is_playing_full_screen_story and StoryMgr:is_playing_full_screen_story() then return end
-  if TimeLineSeqPlayer and TimeLineSeqPlayer.IS_PLAY_TIMELINE then return end
-  local sl = SceneMgr and SceneMgr.get_scene_logic and SceneMgr:get_scene_logic()
-  if not sl or type(sl.v_npc_contact) ~= 'table' or type(sl.v_func_npc_map) ~= 'table' then return end
-  for uuid, contact in pairs(sl.v_npc_contact) do
-    if contact == true and sl.v_func_npc_map[uuid] then
-      _G._bb_prologue_interacted = _G._bb_prologue_interacted or {}
-      local key = tostring(uuid)
-      if not _G._bb_prologue_interacted[key] then
-        _G._bb_prologue_interacted[key] = true
-        local npc = sl.v_func_npc_map[uuid]
-        _G._bb_dump_prologue_npc_diag(sl, npc, uuid)
-        local npc_id = (type(npc) == 'table' and type(npc.data) == 'table' and (npc.data.npc_id or npc.data.id or npc.data.NPCId)) or (type(npc) == 'table' and npc.v_npc_id) or nil
-        _G._bb_last_ofnie_npc_id = nil
-        local ok, err, has_click, has_lp = _G._bb_trigger_fight_npc_interact()
-        if npc_id ~= nil and _G._bb_last_ofnie_npc_id == nil then
-          local runner = (sl.get_scene_logic_runner and sl:get_scene_logic_runner()) or (SceneMgr.get_scene_logic_runner and SceneMgr:get_scene_logic_runner())
-          if runner and runner.on_func_npc_interact_end then
-            pcall(runner.on_func_npc_interact_end, runner, npc_id)
-          end
-        end
-        CS.UnityEngine.Debug.Log(string.format('[BBHost-PrologueAutoInteract] uuid=%s npc_id=%s click_cb=%s lp_cb=%s ok=%s err=%s last_ofnie=%s',
-          key, tostring(npc_id), tostring(has_click), tostring(has_lp), tostring(ok), tostring(err), tostring(_G._bb_last_ofnie_npc_id)))
-      end
-    end
-  end
+  -- Auto-interact disabled in prologue.
+  return
 end
 local _bb_combat_pack = table.pack or function(...) return { n = select('#', ...), ... } end
 local _bb_combat_unpack = table.unpack or unpack
@@ -3888,7 +4137,6 @@ return ''
         private string _lastCutsceneBlockReason = "";
         private float _postCutsceneCheckTimer = 0f;
         private float _fightEndPollTimer = 0.25f;
-        private bool _interactBtnRayLogged = false;
         private static float _sensX = 1.0f;
         private static float _sensY = 1.0f;
         private static float _zoomPinch = 5.2f;
@@ -4045,6 +4293,43 @@ return ''
             }
         }
 
+        private void UpdateSkillAimMouse()
+        {
+            if (!Application.isFocused || _luaEnv == null || _doStr == null) return;
+            bool isLocked = (Cursor.lockState == CursorLockMode.Locked) && _actionCamLocked;
+            if (isLocked)
+            {
+                try
+                {
+                    var sRet = _doStr.Invoke(_luaEnv, new object[] { "return _G._bb_is_scripted_camera_active and _G._bb_is_scripted_camera_active() or false", "BBSkillAimScriptedChk", null }) as object[];
+                    if (sRet != null && sRet.Length > 0 && sRet[0] is bool sc && sc)
+                    {
+                        isLocked = false;
+                    }
+                }
+                catch { }
+            }
+            if (!isLocked && (!Cursor.visible || Cursor.lockState != CursorLockMode.None))
+            {
+                Cursor.visible = true;
+                Cursor.lockState = CursorLockMode.None;
+                SyncCursorModeForDisplay();
+            }
+            // Leave native click-and-drag on the skill button untouched when cursor is unlocked and LMB is held
+            if (!isLocked && Input.GetMouseButton(0)) return;
+            Vector3 mp = Input.mousePosition;
+            float mdx = isLocked ? Input.GetAxis("Mouse X") * _sensX : 0f;
+            float mdy = isLocked ? Input.GetAxis("Mouse Y") * _sensY : 0f;
+            try
+            {
+                string cmd = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "if _G._bb_update_skill_aim then _G._bb_update_skill_aim({0}, {1:F2}, {2:F2}, {3:F4}, {4:F4}) end",
+                    isLocked ? "true" : "false", mp.x, mp.y, mdx, mdy);
+                _doStr.Invoke(_luaEnv, new object[] { cmd, "BBSkillAim", null });
+            }
+            catch { }
+        }
+
         private void Update()
         {
             if (_debugEnabled)
@@ -4072,35 +4357,12 @@ return ''
                 _sensY = Mathf.Clamp(PlayerPrefs.GetFloat("BB_3DSensY", 1.0f), 0.1f, 3.0f);
                 _zoomPinch = Mathf.Clamp(PlayerPrefs.GetFloat("BB_3DZoom", 5.2f), 1.5f, 12.0f);
             }
+            UpdateSkillAimMouse();
             _fightEndPollTimer -= Time.unscaledDeltaTime;
             if (_fightEndPollTimer <= 0f)
             {
                 _fightEndPollTimer = 0.25f;
                 try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_check_prologue_auto_interact then _G._bb_check_prologue_auto_interact() end", "BBFightEndWatchdog", null }); } catch { }
-                if (!_interactBtnRayLogged && EventSystem.current != null)
-                {
-                    try
-                    {
-                        var btnRet = _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_get_interact_btn_screen_pos then return _G._bb_get_interact_btn_screen_pos() end return false, -1, -1", "BBBtnRay", null }) as object[];
-                        if (btnRet != null && btnRet.Length >= 3 && btnRet[0] is bool btnAct && btnAct)
-                        {
-                            _interactBtnRayLogged = true;
-                            float sx = Convert.ToSingle(btnRet[1]);
-                            float sy = Convert.ToSingle(btnRet[2]);
-                            var ped = new PointerEventData(EventSystem.current) { position = new Vector2(sx, sy) };
-                            var hits = new System.Collections.Generic.List<RaycastResult>();
-                            EventSystem.current.RaycastAll(ped, hits);
-                            var sb = new System.Text.StringBuilder();
-                            for (int i = 0; i < Math.Min(hits.Count, 5); i++)
-                            {
-                                if (i > 0) sb.Append(" -> ");
-                                sb.Append(hits[i].gameObject != null ? hits[i].gameObject.name : "null");
-                            }
-                            Debug.Log($"[BBHost-PrologueAutoInteract] Btn_Interact_btn RaycastAll({sx:F1},{sy:F1}) hits={hits.Count} top=[{sb}]");
-                        }
-                    }
-                    catch { }
-                }
             }
             bool actionCam = false;
             try
@@ -4115,8 +4377,17 @@ return ''
                 if (_actionCamLocked)
                 {
                     _actionCamLocked = false;
+                    Cursor.visible = true;
+                    Cursor.lockState = CursorLockMode.None;
+                    SyncCursorModeForDisplay();
                     try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_pan_camera_end then _G._bb_pan_camera_end() end", "BBActionCamEnd", null }); } catch { }
                     Debug.Log("[BBHost-3DView] Unlocked cursor (mode switched)");
+                }
+                else if (!Cursor.visible || Cursor.lockState != CursorLockMode.None)
+                {
+                    Cursor.visible = true;
+                    Cursor.lockState = CursorLockMode.None;
+                    SyncCursorModeForDisplay();
                 }
                 _lastBlockReason = "";
                 if (!Input.simulateMouseWithTouches) Input.simulateMouseWithTouches = true;
@@ -4223,7 +4494,7 @@ return ''
                 {
                     try { _doStr.Invoke(_luaEnv, new object[] { "if _G._bb_on_scroll_during_finger_guide then _G._bb_on_scroll_during_finger_guide() end", "BBFingerGuideScrollBlk", null }); } catch { }
                 }
-                if (blockReason == "story" || blockReason == "ui=ui_timeline" || blockReason == "ui=story" ||
+                if (blockReason == "timeline" || blockReason == "story" || blockReason == "ui=ui_timeline" || blockReason == "ui=story" ||
                     blockReason == "overlay=story" || blockReason == "overlay=ui_timeline" || blockReason == "overlay=ui_blackfade")
                 {
                     _wasCutsceneBlocked = true;
@@ -4246,6 +4517,7 @@ return ''
                 {
                     _wasCutsceneBlocked = false;
                     _postCutsceneCheckTimer = 1.5f;
+                    try { _doStr.Invoke(_luaEnv, new object[] { "if Global and Global.camera then Global.camera._bb_tuned_cfg_id = nil end; _G._bb_cam_transition_pending = true", "BBCutsceneRetune", null }); } catch { }
                     LogCutsceneExitDiag(_lastCutsceneBlockReason);
                 }
                 if (_postCutsceneCheckTimer > 0f)
@@ -4387,15 +4659,25 @@ return ''
                         float scroll = Input.mouseScrollDelta.y;
                         if (Mathf.Abs(scroll) > 0.01f)
                         {
-                            _zoomPinch = Mathf.Clamp(_zoomPinch - scroll * 0.55f, 1.5f, 12.0f);
-                            PlayerPrefs.SetFloat("BB_3DZoom", _zoomPinch);
+                            bool inPrologueLock = false;
                             try
                             {
-                                string zcmd = string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                                    "if _G._bb_on_scroll_during_finger_guide then _G._bb_on_scroll_during_finger_guide() end; if _G._bb_set_3d_zoom then _G._bb_set_3d_zoom({0:F4}) end", _zoomPinch);
-                                _doStr.Invoke(_luaEnv, new object[] { zcmd, "BB3DZoom", null });
+                                var pRet = _doStr.Invoke(_luaEnv, new object[] { "return _G._bb_is_prologue_active and _G._bb_is_prologue_active() or false", "BBPrologueScrollLockChk", null }) as object[];
+                                inPrologueLock = pRet != null && pRet.Length > 0 && pRet[0] is bool pb && pb;
                             }
                             catch { }
+                            if (!inPrologueLock)
+                            {
+                                _zoomPinch = Mathf.Clamp(_zoomPinch - scroll * 0.55f, 1.5f, 12.0f);
+                                PlayerPrefs.SetFloat("BB_3DZoom", _zoomPinch);
+                                try
+                                {
+                                    string zcmd = string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                                        "if _G._bb_on_scroll_during_finger_guide then _G._bb_on_scroll_during_finger_guide() end; if _G._bb_set_3d_zoom then _G._bb_set_3d_zoom({0:F4}) end", _zoomPinch);
+                                    _doStr.Invoke(_luaEnv, new object[] { zcmd, "BB3DZoom", null });
+                                }
+                                catch { }
+                            }
                         }
                         if (Input.GetMouseButtonDown(0))
                         {

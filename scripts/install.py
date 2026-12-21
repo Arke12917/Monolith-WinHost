@@ -190,6 +190,42 @@ def extract_hotupdate_dlls(apk_path, cdn_dir, out_dir):
         raise RuntimeError("Failed to extract any hot-update DLLs from APK/CDN bundles.")
 
 
+def validate_cdn_dir(cdn_dir):
+    if not cdn_dir or not os.path.isdir(cdn_dir):
+        raise SystemExit(f"ERROR: Game Data / CDN folder not found: {cdn_dir or '<empty>'}")
+
+    ab_files = [
+        fn for fn in os.listdir(cdn_dir)
+        if fn.lower().endswith(".ab") and os.path.isfile(os.path.join(cdn_dir, fn))
+    ]
+    missing = []
+    if len(ab_files) == 0:
+        missing.append(".ab files (0 found)")
+    required_files = ("CriWare.acf", "bgm_main.acb", "6712a05740da999dbb9427c4fbb05d64.ab")
+    for req in required_files:
+        if not os.path.isfile(os.path.join(cdn_dir, req)):
+            missing.append(req)
+
+    if missing:
+        hint = ""
+        if len(ab_files) == 0:
+            for sub in ("assetbundles", "cdn", "data"):
+                sub_path = os.path.join(cdn_dir, sub)
+                if os.path.isdir(sub_path):
+                    try:
+                        if any(
+                            fn.lower().endswith(".ab") and os.path.isfile(os.path.join(sub_path, fn))
+                            for fn in os.listdir(sub_path)
+                        ):
+                            hint = f" (try subfolder: {sub_path})"
+                            break
+                    except OSError:
+                        pass
+        raise SystemExit(f"ERROR: Invalid Game Data / CDN folder '{cdn_dir}'. Missing: {', '.join(missing)}{hint}")
+
+    print(f"[Installer] CDN folder OK: {len(ab_files)} .ab files, {', '.join(required_files)} found in {cdn_dir}")
+
+
 def main():
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     ap = argparse.ArgumentParser(description="Black Beacon PC Port Installer")
@@ -212,10 +248,11 @@ def main():
 
     cdn_dir = args.cdn
     if not cdn_dir:
-        print("Select Cerulean Eternity's patched game data / CDN folder (Cancel if none)...")
+        print("Select Cerulean Eternity's patched game data / CDN folder...")
         cdn_dir = pick_folder_dialog("Select Patched Game Data / CDN Folder")
         if not cdn_dir:
-            cdn_dir = input("Enter path to patched game data folder (or press Enter to skip): ").strip().strip('"')
+            cdn_dir = input("Enter path to patched game data folder: ").strip().strip('"')
+    validate_cdn_dir(cdn_dir)
 
     cri_dir = args.criware
     if not cri_dir and not args.skip_criware:

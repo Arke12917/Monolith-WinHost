@@ -83,6 +83,7 @@ public sealed class MainForm : Form
     private readonly TextBox _cdnBox = new();
     private readonly TextBox _criBox = new();
     private readonly TextBox _outBox = new();
+    private readonly Label _cdnStatus = new();
     private readonly Label _criStatus = new();
     private readonly FlatActionButton _installBtn = new();
     private readonly FlatActionButton _depsBtn = new();
@@ -140,6 +141,7 @@ public sealed class MainForm : Form
 
         SwitchTab(0);
         ApplyConfigToControls();
+        UpdateCdnStatus();
         UpdateCriwareStatus();
         RefreshVersionLabels();
         UpdateActionState();
@@ -613,7 +615,13 @@ public sealed class MainForm : Form
         AddPathRow(0, "PATCHED .APK FILE", _apkBox, y, isFile: true);
         y += 56;
         AddPathRow(1, "PATCHED GAME DATA / CDN FOLDER", _cdnBox, y, isFile: false);
-        y += 56;
+
+        _cdnStatus.Location = new Point(36, y + 48);
+        _cdnStatus.AutoSize = true;
+        _cdnStatus.Font = Theme.UI(8.5f);
+        _setupView.Controls.Add(_cdnStatus);
+
+        y += 72;
         AddPathRow(2, "CRIWARE WIN64 FOLDER (cri_ware_unity.dll & cri_mana_vpx.dll)", _criBox, y, isFile: false);
 
         _criStatus.Location = new Point(36, y + 48);
@@ -629,6 +637,7 @@ public sealed class MainForm : Form
             RefreshVersionLabels();
             UpdateActionState();
         };
+        _cdnBox.TextChanged += (_, _) => UpdateCdnStatus();
         _criBox.TextChanged += (_, _) => UpdateCriwareStatus();
 
         y += 66;
@@ -1227,6 +1236,70 @@ public sealed class MainForm : Form
         }
     }
 
+    private (bool ok, string message) ValidateCdnFolder(string dir)
+    {
+        if (string.IsNullOrWhiteSpace(dir))
+            return (false, "Game Data / CDN folder not selected (required).");
+        if (!Directory.Exists(dir))
+            return (false, "Folder does not exist.");
+
+        int abCount = 0;
+        try
+        {
+            foreach (var _ in Directory.EnumerateFiles(dir, "*.ab", SearchOption.TopDirectoryOnly))
+                abCount++;
+        }
+        catch (Exception ex)
+        {
+            return (false, $"Cannot read folder: {ex.Message}");
+        }
+
+        string[] requiredFiles = { "CriWare.acf", "bgm_main.acb", "6712a05740da999dbb9427c4fbb05d64.ab" };
+        var missing = new List<string>();
+        if (abCount == 0) missing.Add(".ab files (0 found)");
+        foreach (string f in requiredFiles)
+        {
+            if (!File.Exists(Path.Combine(dir, f)))
+                missing.Add(f);
+        }
+
+        if (missing.Count == 0)
+            return (true, $"OK: Found {abCount} .ab files, CriWare.acf, bgm_main.acb, 6712a05740da999dbb9427c4fbb05d64.ab.");
+
+        string msg = $"Missing: {string.Join(", ", missing)}";
+        if (abCount == 0)
+        {
+            foreach (string subName in new[] { "assetbundles", "cdn", "data" })
+            {
+                string subPath = Path.Combine(dir, subName);
+                if (!Directory.Exists(subPath)) continue;
+                try
+                {
+                    bool hasAb = false;
+                    foreach (var _ in Directory.EnumerateFiles(subPath, "*.ab", SearchOption.TopDirectoryOnly))
+                    {
+                        hasAb = true;
+                        break;
+                    }
+                    if (hasAb)
+                    {
+                        msg += $" — try subfolder '{subName}\\'";
+                        break;
+                    }
+                }
+                catch { }
+            }
+        }
+        return (false, msg);
+    }
+
+    private void UpdateCdnStatus()
+    {
+        var (ok, message) = ValidateCdnFolder(_cdnBox.Text.Trim());
+        _cdnStatus.ForeColor = ok ? Theme.Ok : Theme.Warn;
+        _cdnStatus.Text = message;
+    }
+
     private void UpdateCriwareStatus()
     {
         string dir = _criBox.Text.Trim();
@@ -1360,6 +1433,17 @@ public sealed class MainForm : Form
             ? "[OK]   Il2CppDumper: Present in tools\\Il2CppDumper\\"
             : "[INFO] Il2CppDumper: Will auto-download from GitHub during Install");
 
+        var (cdnOk, cdnMsg) = ValidateCdnFolder(_cdnBox.Text.Trim());
+        if (cdnOk)
+        {
+            lines.AppendLine($"[OK]   Game Data / CDN: {cdnMsg}");
+        }
+        else
+        {
+            missingRequired = true;
+            lines.AppendLine($"[MISS] Game Data / CDN: {cdnMsg}");
+        }
+
         string report = lines.ToString().TrimEnd();
         _logBox.AppendText("=== Dependency Check ===" + Environment.NewLine + report + Environment.NewLine + Environment.NewLine);
 
@@ -1412,6 +1496,12 @@ public sealed class MainForm : Form
         if (!File.Exists(apk))
         {
             MessageBox.Show(this, "Please select a valid patched .apk file.", "Missing APK", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
+        }
+        var (cdnOk, cdnMsg) = ValidateCdnFolder(cdn);
+        if (!cdnOk)
+        {
+            MessageBox.Show(this, $"Invalid Game Data / CDN folder:\n\n{cdnMsg}", "Invalid CDN Folder", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
         if (string.IsNullOrWhiteSpace(outDir))
