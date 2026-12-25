@@ -37,6 +37,7 @@ Native Windows x64 Unity host, patcher, and auto-updating launcher for **Black B
 After initial setup, **`BlackBeaconLauncher.exe`** automatically checks GitHub Releases on startup:
 - **Runtime / Game Host Updates:** Downloads and applies `BlackBeacon_Patch.zip` directly over your `runtime/` and `Game/` folders while preserving your `StreamingAssets/`, saves, logs, and patched Unity metadata (`ScriptingAssemblies.json`, `globalgamemanagers`).
 - **Launcher Updates:** Downloads `BlackBeaconLauncher.exe` with SHA-256 verification and swaps itself cleanly on restart.
+- **Game File Updates (Cerulean Eternity):** when the kit was installed by the Cerulean Eternity installer, it carries `scripts/ce_update/updrun.py`. The launcher runs it with the kit's own Python at startup (`src/LauncherUI/CeUpdater.cs`): it checks a signed release index, and if any bundle in `StreamingAssets/assetbundles` is behind it shows UPDATE GAME (the game cannot be started until it is applied; an offline check does not block). The files it fetches are the same bundles the install script makes, as `pc_form` in `bulk_repack_win64.py` repacks them. A kit without that folder behaves as before.
 
 ---
 

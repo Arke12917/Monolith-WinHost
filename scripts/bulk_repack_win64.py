@@ -68,6 +68,28 @@ def save_source_manifest(path, sources):
     os.replace(tmp_path, path)
 
 
+# The PC form of one Android bundle: retargeted to Windows 64-bit, the HDR textures the PC player cannot read converted, and saved again with LZ4.
+# `raw` is the bundle's bytes and `bname` its name (only used in the log lines). The caller has set UnityPy's decrypt key (see init_worker).
+# The result depends on nothing but `raw`, so the CE update builder calls this same function to make the PC files an update step carries.
+def pc_form(raw, bname=""):
+    env = UnityPy.load(raw)
+    env.file.version_engine = "2021.3.29f1"
+    for f in env.file.files.values():
+        if hasattr(f, "header"):
+            f.set_version("2021.3.29f1")
+            f._m_target_platform = int(BuildTarget.StandaloneWindows64)
+            f.target_platform = BuildTarget.StandaloneWindows64
+            f.mark_changed()
+
+    # The PC player cannot read ASTC HDR textures (the sky and the reflection probes came out as a garbled mosaic), so store them as half-float.
+    converted, unconverted = hdr_texture_fix.convert_hdr_textures(env)
+    if converted:
+        print(f"HDR textures converted in {bname}: {', '.join(converted)}", flush=True)
+    for tex_name, reason in unconverted:
+        print(f"WARNING: HDR texture {tex_name} in {bname} left as ASTC HDR: {reason}", flush=True)
+    return env.file.save(packer="lz4")
+
+
 def process_one(item):
     bname, src_kind, src_path, out_dir, signature, cached_signature = item
     out_p = os.path.join(out_dir, bname)
@@ -82,23 +104,7 @@ def process_one(item):
         else:
             raw = _zf.open(src_path).read()
 
-        env = UnityPy.load(raw)
-        env.file.version_engine = "2021.3.29f1"
-        for f in env.file.files.values():
-            if hasattr(f, "header"):
-                f.set_version("2021.3.29f1")
-                f._m_target_platform = int(BuildTarget.StandaloneWindows64)
-                f.target_platform = BuildTarget.StandaloneWindows64
-                f.mark_changed()
-
-        # The PC player cannot read ASTC HDR textures (the sky and the reflection probes came out as a garbled mosaic), so store them as half-float.
-        converted, unconverted = hdr_texture_fix.convert_hdr_textures(env)
-        if converted:
-            print(f"HDR textures converted in {bname}: {', '.join(converted)}", flush=True)
-        for tex_name, reason in unconverted:
-            print(f"WARNING: HDR texture {tex_name} in {bname} left as ASTC HDR: {reason}", flush=True)
-
-        out_bytes = env.file.save(packer="lz4")
+        out_bytes = pc_form(raw, bname)
         tmp_p = out_p + ".tmp"
         with open(tmp_p, "wb") as fp:
             fp.write(out_bytes)

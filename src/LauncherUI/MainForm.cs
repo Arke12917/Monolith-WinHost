@@ -35,6 +35,10 @@ public sealed class MainForm : Form
         RetryUpdate
     }
 
+    // What the Cerulean Eternity update check found last, or null when none was made or the kit has no updater. Every update is mandatory,
+    // so while this says "available" the game cannot be started from here (the same rule as the phone versions).
+    private CeUpdateStatus? _ceUpdate;
+
     private readonly string _rootDir;
     private readonly string _configPath;
     private readonly string _launcherVersion;
@@ -1003,6 +1007,15 @@ public sealed class MainForm : Form
             return;
         }
 
+        if (_ceUpdate?.Available == true)
+        {
+            _actionMode = PrimaryActionMode.UpdateGame;
+            _primaryBtn.Text = "UPDATE GAME";
+            _primaryBtn.Enabled = true;
+            _secondaryPlayBtn.Enabled = false;
+            return;
+        }
+
         _actionMode = PrimaryActionMode.Play;
         _primaryBtn.Text = "PLAY";
         _primaryBtn.Enabled = true;
@@ -1100,7 +1113,10 @@ public sealed class MainForm : Form
                 break;
             case PrimaryActionMode.UpdateGame:
             case PrimaryActionMode.RetryUpdate:
-                await RunGameUpdateAsync(forceRepair: false);
+                if (_ceUpdate?.Available == true && _lastCheck?.GameUpdateAvailable != true)
+                    await RunCeUpdateAsync();
+                else
+                    await RunGameUpdateAsync(forceRepair: false);
                 break;
             case PrimaryActionMode.SetupGame:
                 SwitchTab(1);
@@ -1150,6 +1166,52 @@ public sealed class MainForm : Form
             SetHomeStatus("Launcher update failed", ex.Message, 0);
             MessageBox.Show(this, $"Launcher update failed:\n\n{ex.Message}", "Update Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
+    }
+
+    // Asks the updater program whether the game's files are behind the published release, and keeps the answer in _ceUpdate.
+    // A kit without the updater, or a check that failed (offline), leaves no update pending: the player can still start the game they have.
+    private async Task CheckCeUpdateAsync()
+    {
+        _ceUpdate = null;
+        if (!CeUpdater.IsInstalled(_rootDir)) return;
+
+        SetHomeStatus("Checking for game file updates...", "Reading the signed update list", 0);
+        _ceUpdate = await CeUpdater.CheckAsync(_rootDir, GetGameDir());
+    }
+
+    // Brings the game's files up to date with the updater program, showing its progress, and then checks again so the button turns to PLAY.
+    private async Task RunCeUpdateAsync()
+    {
+        if (UpdateService.IsGameRunning())
+        {
+            MessageBox.Show(this, "BBWinHost.exe is currently running. Please close the game before updating.", "Game Running", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            SetHomeStatus("Close BBWinHost.exe to update", "Waiting for game process to exit.", 0);
+            return;
+        }
+
+        _isBusy = true;
+        UpdateActionState();
+        string error = await CeUpdater.ApplyAsync(
+            _rootDir,
+            GetGameDir(),
+            (fraction, text) => SetHomeStatus($"Updating game files: {text}", "Downloading and rebuilding changed files", fraction * 0.95));
+        _isBusy = false;
+
+        if (error.Length > 0)
+        {
+            _actionMode = PrimaryActionMode.RetryUpdate;
+            _primaryBtn.Text = "RETRY";
+            _primaryBtn.Enabled = true;
+            _secondaryPlayBtn.Enabled = false;
+            _checkNowLink.Enabled = true;
+            SetHomeStatus("Update failed \u2014 click RETRY", error, 0);
+            MessageBox.Show(this, $"Game update failed:\n\n{error}", "Update Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return;
+        }
+
+        await CheckCeUpdateAsync();
+        UpdateActionState();
+        SetHomeStatus("Update complete \u2014 ready to launch", $"Launcher: v{_launcherVersion}", 1.0);
     }
 
     private async Task RunGameUpdateAsync(bool forceRepair)
@@ -1218,6 +1280,8 @@ public sealed class MainForm : Form
                 GameUpdateAvailable: false,
                 ErrorMessage: "");
 
+            // The launcher's own patch does not touch the game's bundles, which the file updater tracks; look at those now so no update is skipped.
+            await CheckCeUpdateAsync();
             _isBusy = false;
             RefreshVersionLabels();
             UpdateActionState();
